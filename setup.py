@@ -950,6 +950,10 @@ def _get_megamoe_extension(target_archs: Sequence[str]):
             mega_sources.append(source)
             if mode in ('w4a8_mls', 'wfp4a8'):
                 source_archs[source] = ['gfx938']
+            if mode == 'w4a8' and 'gfx938' in target_archs:
+                decode_src = os.path.join('csrc', 'megamoe', 'mega_moe_w4a8_decode.cu')
+                mega_sources.append(decode_src)
+                source_archs[decode_src] = ['gfx938']
         print(f'[setup] MegaMoE {mode.upper()} fused kernel ' + ('compiled in' if enabled else 'skipped'))
 
     root = os.path.dirname(os.path.abspath(__file__))

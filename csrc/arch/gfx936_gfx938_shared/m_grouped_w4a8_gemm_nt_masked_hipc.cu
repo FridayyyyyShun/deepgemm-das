@@ -113,7 +113,8 @@ template<bool Is_store_A,
     typename ElementAccum = int32_t,
     int N_LOOP_NUM = 4,
     bool ABC_ORDER = false,
-    bool LDS_ONLY_REUSE = false>
+    bool LDS_ONLY_REUSE = false,
+    bool PREFETCH_B_NEXT = false>
 __forceinline__ __device__ void  gemm_nt_marlin_prefill_w4a8(
     const Element* input_ptr, 
     const Element* weight_ptr, 
@@ -271,7 +272,15 @@ __forceinline__ __device__ void  gemm_nt_marlin_prefill_w4a8(
             }
         }
     };
+#if defined(__gfx938__)
+    constexpr bool prefetch_b_next = cache_a_descriptor || PREFETCH_B_NEXT;
+    static_assert(!PREFETCH_B_NEXT ||
+                  (WARP_M == 32 && WARP_N == 32 && WARP_K == 64 &&
+                   WARP_NUM == 4 && STAGE == 2 && N_LOOP_NUM == 2),
+                  "cross-K B prefetch requires the BM32, two-stage persistent tile");
+#else
     constexpr bool prefetch_b_next = cache_a_descriptor;
+#endif
     union {
         vec<int, 4> v;
         uint32_t i[4];
@@ -293,7 +302,12 @@ __forceinline__ __device__ void  gemm_nt_marlin_prefill_w4a8(
     int kloop = 0;
     int i = 0;
     load_a(0);
-    if constexpr (prefetch_b_next) prefetch_first_b(0);
+    if constexpr (cache_a_descriptor) {
+        prefetch_first_b(0);
+    } else if constexpr (prefetch_b_next) {
+        // The baseline skips B loads when there is no complete K128 iteration.
+        if (k_loop_count > 0) prefetch_first_b(0);
+    }
 
 auto compute_kloop = [&](auto prefetch_next_constant) {
     constexpr bool PREFETCH_NEXT = decltype(prefetch_next_constant)::value;
@@ -773,7 +787,8 @@ template<
   int N_LOOP_NUM = 4,
   bool DIRECT_DWORDX4 = false,
   bool PERSISTENT = false,
-  bool LDS_ONLY_REUSE = false>
+  bool LDS_ONLY_REUSE = false,
+  bool PREFETCH_B_NEXT = false>
 __device__ __forceinline__ void compute_w4a8_masked_tile(
     const Element* __restrict__ input,
     const Element* __restrict__ qweight,
@@ -884,7 +899,7 @@ constexpr int store_size = WARP_M  / 4;
       
 
       constexpr int SIZE_K = 0;
-      gemm_nt_marlin_prefill_w4a8<false, 0, 0, WARP_NUM, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WARP_M, WARP_N, WARP_K, STAGES, GROUP_N, GROUP_K, SIZE_K, Element, scalar_t, N_LOOP_NUM, DIRECT_DWORDX4, LDS_ONLY_REUSE>
+      gemm_nt_marlin_prefill_w4a8<false, 0, 0, WARP_NUM, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WARP_M, WARP_N, WARP_K, STAGES, GROUP_N, GROUP_K, SIZE_K, Element, scalar_t, N_LOOP_NUM, DIRECT_DWORDX4, LDS_ONLY_REUSE, PREFETCH_B_NEXT>
       (g_input, g_qweight, input_lds, qweight_lds, input_scale, g_weight_scale, size_m, valid_m, A_reg, B_reg, C_reg, warp_id, size_k, size_k, stride_asm, stride_ask, stride_bse, stride_bsn, stride_bsk, expert_id, block_in_expert);
     __builtin_hcu_sched_barrier(0);
     if constexpr (defer_b_scale) {
@@ -1042,7 +1057,8 @@ template<
   bool DIRECT_DWORDX4 = false,
   bool PERSISTENT = false,
   bool LDS_ONLY_REUSE = false,
-  bool ADAPTIVE = false>
+  bool ADAPTIVE = false,
+  bool PREFETCH_B_NEXT = false>
 __global__ void __launch_bounds__(256,1) DEEPGEMM_W4A8_I8_PERCHANNEL_MARLIN_HIP_NT_MASKED(
   const Element* __restrict__ input,
   const Element* __restrict__ qweight,
@@ -1137,10 +1153,11 @@ __global__ void __launch_bounds__(256,1) DEEPGEMM_W4A8_I8_PERCHANNEL_MARLIN_HIP_
             stride_bse, stride_bsn, stride_bsk, expert_id,
             block_m_base / 16, block_m_base, valid_m, bidy);
     } else if (remaining <= 32) {
+      // BM64 already prefetches across K. Reuse that schedule for BM32 tails.
       compute_w4a8_masked_tile<
         scalar_t, Element, WARP_NUM, 32, BLOCK_SIZE_N, BLOCK_SIZE_K,
         32, WARP_N, WARP_K, GROUP_N, GROUP_K, STAGES, N_LOOP_NUM,
-        DIRECT_DWORDX4, false, LDS_ONLY_REUSE>(
+        DIRECT_DWORDX4, false, LDS_ONLY_REUSE, PREFETCH_B_NEXT>(
             input, qweight, output, input_scale, weight_scale,
             size_m, size_n, size_k, stride_asm, stride_ask,
             stride_bse, stride_bsn, stride_bsk, expert_id,
@@ -1161,7 +1178,7 @@ __global__ void __launch_bounds__(256,1) DEEPGEMM_W4A8_I8_PERCHANNEL_MARLIN_HIP_
     compute_w4a8_masked_tile<
         scalar_t, Element, WARP_NUM, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K,
         WARP_M, WARP_N, WARP_K, GROUP_N, GROUP_K, STAGES, N_LOOP_NUM,
-        DIRECT_DWORDX4, PERSISTENT, LDS_ONLY_REUSE>(
+        DIRECT_DWORDX4, PERSISTENT, LDS_ONLY_REUSE, PREFETCH_B_NEXT>(
             input, qweight, output, input_scale, weight_scale,
             size_m, size_n, size_k, stride_asm, stride_ask,
             stride_bse, stride_bsn, stride_bsk, expert_id,
@@ -1192,7 +1209,7 @@ __global__ void __launch_bounds__(256,1) DEEPGEMM_W4A8_I8_PERCHANNEL_MARLIN_HIP_
   }
 }
 
-template<int BLOCK_SIZE_M, int BLOCK_SIZE_N, int BLOCK_SIZE_K, int WARP_M, int WARP_N, int WARP_K, int STAGES, typename T, typename T_hidden, int N_LOOP_NUM, bool DIRECT_DWORDX4, bool PERSISTENT = false, bool LDS_ONLY_REUSE = false, bool ADAPTIVE = false>
+template<int BLOCK_SIZE_M, int BLOCK_SIZE_N, int BLOCK_SIZE_K, int WARP_M, int WARP_N, int WARP_K, int STAGES, typename T, typename T_hidden, int N_LOOP_NUM, bool DIRECT_DWORDX4, bool PERSISTENT = false, bool LDS_ONLY_REUSE = false, bool ADAPTIVE = false, bool PREFETCH_B_NEXT = false>
 void launch_w4a8_hipc_masked_prefill_kernel(
     const GemmParams_w4a8<T,T_hidden>& params) {
     const int WARP_NUM = (BLOCK_SIZE_N / WARP_N) * (BLOCK_SIZE_K / WARP_K);
@@ -1227,7 +1244,7 @@ void launch_w4a8_hipc_masked_prefill_kernel(
     const hipStream_t stream = at::cuda::getCurrentHIPStream();
 
     DEEPGEMM_W4A8_I8_PERCHANNEL_MARLIN_HIP_NT_MASKED<T_hidden,char, WARP_NUM, BLOCK_SIZE_M, BLOCK_SIZE_N, BLOCK_SIZE_K, WARP_M, WARP_N, WARP_K,
-    GROUP_N, GROUP_K, STAGES, N_LOOP_NUM, DIRECT_DWORDX4, PERSISTENT, LDS_ONLY_REUSE, ADAPTIVE><<<gridDim, blockDim, shared_mem_size, stream>>>(
+    GROUP_N, GROUP_K, STAGES, N_LOOP_NUM, DIRECT_DWORDX4, PERSISTENT, LDS_ONLY_REUSE, ADAPTIVE, PREFETCH_B_NEXT><<<gridDim, blockDim, shared_mem_size, stream>>>(
     params.ptr_A,
     params.ptr_B0,
     params.ptr_C,
@@ -1252,7 +1269,7 @@ namespace deepgemm {
 
 constexpr int kW4A8HipcBlockM = 64;
 
-template <int BLOCK_SIZE_M, int N_LOOP_NUM, typename scalar_t, bool LDS_ONLY_REUSE = false, bool ADAPTIVE = false>
+template <int BLOCK_SIZE_M, int N_LOOP_NUM, typename scalar_t, bool LDS_ONLY_REUSE = false, bool ADAPTIVE = false, bool PREFETCH_B_NEXT = false>
 void launch_w4a8_hipc_masked_persistent(
     const torch::Tensor& input,
     const torch::Tensor& b_qweight,
@@ -1290,7 +1307,7 @@ void launch_w4a8_hipc_masked_persistent(
       signal);
   launch_w4a8_hipc_masked_prefill_kernel<
       BLOCK_SIZE_M, 128, 64, BLOCK_SIZE_M, 32, 64, 2,
-      char, scalar_t, N_LOOP_NUM, true, true, LDS_ONLY_REUSE, ADAPTIVE>(
+      char, scalar_t, N_LOOP_NUM, true, true, LDS_ONLY_REUSE, ADAPTIVE, PREFETCH_B_NEXT>(
           persistent_params);
 }
 
@@ -1383,6 +1400,13 @@ std::pair<int, int> launch_w4a8_hipc_masked_prefill(
         experts, size_m, size_n, size_k, persistent_multiplier,
         enable_overlap, signal);
     return {64, 2 * DIVIDE(size_n, 128 * 2)};
+  } else if (mode == 1332) {
+    // Same BM32 tile and completion layout as 1322, with next-K B prefetch.
+    launch_w4a8_hipc_masked_persistent<32, 2, scalar_t, false, false, true>(
+        input, b_qweight, output, a_scale, b_scale, masked_m,
+        experts, size_m, size_n, size_k, persistent_multiplier,
+        enable_overlap, signal);
+    return {64, 2 * DIVIDE(size_n, 128 * 2)};
   } else if (mode == 1034 || mode == 1324) {
     launch_w4a8_hipc_masked_persistent<32, 4, scalar_t>(
         input, b_qweight, output, a_scale, b_scale, masked_m,
@@ -1410,15 +1434,20 @@ std::pair<int, int> launch_w4a8_hipc_masked_prefill(
         experts, size_m, size_n, size_k, persistent_multiplier,
         enable_overlap, signal);
     return {64, size_n / 384};
-  } else if (mode == 1662 || mode == 1663) {
+  } else if (mode == 1662 || mode == 1663 || mode == 1762) {
     // Opt-in adaptive BM16/32/64 with two or three adjacent N tiles.
-    const int loops = mode == 1662 ? 2 : 3;
+    const int loops = mode == 1663 ? 3 : 2;
     TORCH_CHECK(size_k % 128 == 0,
                 "adaptive W4A8 modes require K divisible by 128");
     TORCH_CHECK(size_n % (128 * loops) == 0,
                 "adaptive W4A8 mode ", mode, " requires N divisible by ",
                 128 * loops);
-    if (mode == 1662) {
+    if (mode == 1762) {
+      launch_w4a8_hipc_masked_persistent<64, 2, scalar_t, false, true, true>(
+          input, b_qweight, output, a_scale, b_scale, masked_m,
+          experts, size_m, size_n, size_k, persistent_multiplier,
+          enable_overlap, signal);
+    } else if (mode == 1662) {
       launch_w4a8_hipc_masked_persistent<64, 2, scalar_t, false, true>(
           input, b_qweight, output, a_scale, b_scale, masked_m,
           experts, size_m, size_n, size_k, persistent_multiplier,
@@ -1490,9 +1519,9 @@ std::tuple<int64_t, int64_t> m_grouped_marlin_w4a8_gemm_nt_masked_hipc(
           mode == 1031 || mode == 1032 || mode == 1034 ||
           mode == 1061 || mode == 1062 || mode == 1070 ||
           mode == 1161 || mode == 1162 || mode == 1164 ||
-          mode == 1321 || mode == 1322 || mode == 1324 ||
+          mode == 1321 || mode == 1322 || mode == 1324 || mode == 1332 ||
           mode == 1641 || mode == 1642 || mode == 1643 || mode == 1644 ||
-          mode == 1662 || mode == 1663 || mode == 2282,
+          mode == 1662 || mode == 1663 || mode == 1762 || mode == 2282,
       mode, " mode error.");
 
   int32_t* signal_ptr = nullptr;

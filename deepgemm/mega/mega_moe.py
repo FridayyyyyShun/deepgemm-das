@@ -250,6 +250,41 @@ def decode_enabled_for_config(
     return key in _DECODE_PHASED_SHAPES
 
 
+_W4A8_DECODE_PHASED_SHAPES = frozenset({
+    (6, 5120, 2304),   # V4.1 topk6 decode
+    (3, 5120, 2304),   # dspark-mark topk3 decode
+})
+
+
+def w4a8_decode_enabled_for_config(
+    num_experts: int,
+    num_max_tokens_per_rank: int,
+    num_topk: int,
+    hidden: int,
+    intermediate_hidden: int,
+    num_ranks: int,
+) -> bool:
+    if not hasattr(_C, "w4a8_decode_mega_moe"):
+        return False
+    value = os.environ.get("MEGAMOE_W4A8_DECODE_OPT_ENABLE")
+    if value is not None and value.strip() != "":
+        if value.strip() != "1":
+            return False
+    else:
+        w8_val = os.environ.get("MEGAMOE_W8A8_DECODE_OPT_ENABLE")
+        if w8_val is not None and w8_val.strip() != "":
+            if w8_val.strip() != "1":
+                return False
+        elif int(num_max_tokens_per_rank) > decode_phased_threshold():
+            return False
+    if num_ranks <= 0 or num_experts % num_ranks != 0:
+        return False
+    experts_per_rank = num_experts // num_ranks
+    if not (0 < num_ranks <= 64 and 0 < experts_per_rank <= _DECODE_MAX_EXPERTS_PER_RANK):
+        return False
+    return (int(num_topk), int(hidden), int(intermediate_hidden)) in _W4A8_DECODE_PHASED_SHAPES
+
+
 def _warn_decode_capacity(num_max_tokens_per_rank: int) -> None:
     """Warn once when the capacity is above the advisory decode bound."""
     max_cap = decode_phased_max_cap()
@@ -454,22 +489,34 @@ class SymmBuffer:
         # buffer; decode=False allocates exactly what the unified LL/HT flow
         # needs.  DG_MEGA_DECODE_MAX_CAP is only an advisory warning bound; it
         # does not switch backends after the weights have been packed.
-        self.decode = decode_enabled_for_config(
-            num_experts=num_experts,
-            num_max_tokens_per_rank=num_max_tokens_per_rank,
-            num_topk=num_topk,
-            hidden=hidden,
-            intermediate_hidden=intermediate_hidden,
-            num_ranks=group.size(),
-        )
-        if self.decode:
-            _warn_decode_capacity(num_max_tokens_per_rank)
+        self.decode = False
+        if mode == "w8a8":
+            self.decode = decode_enabled_for_config(
+                num_experts=num_experts,
+                num_max_tokens_per_rank=num_max_tokens_per_rank,
+                num_topk=num_topk,
+                hidden=hidden,
+                intermediate_hidden=intermediate_hidden,
+                num_ranks=group.size(),
+            )
+            if self.decode:
+                _warn_decode_capacity(num_max_tokens_per_rank)
+        elif mode == "w4a8" and not _w4a8_hang_fix_slot:
+            self.decode = w4a8_decode_enabled_for_config(
+                num_experts=num_experts,
+                num_max_tokens_per_rank=num_max_tokens_per_rank,
+                num_topk=num_topk,
+                hidden=hidden,
+                intermediate_hidden=intermediate_hidden,
+                num_ranks=group.size(),
+            )
 
         # On gfx938 with W4A8 MLS enabled, allocate only the compact 2-slot P2P
         # ring + single-buffered local work pool (skipping the legacy 5.5 GB
         # local buffer and dual-workspace duplication).
         if (
             mode == "w4a8"
+            and not self.decode
             and not _w4a8_hang_fix_slot
             and w4a8_mls_enabled_for_config(
                 num_experts=num_experts,
@@ -487,7 +534,7 @@ class SymmBuffer:
         # 1. Compute buffer sizes
         #    ipc_bytes: uncached for P2P regions
         #    local_bytes: regular hipMalloc (with L2 cache) for GEMM staging
-        if mode in ("w4a8", "wfp4a8"):
+        if (mode == "w4a8" and not self.decode) or mode == "wfp4a8":
             ipc_bytes, local_bytes, slice_fn = get_symm_buffer_size(
                 group.size(),
                 num_experts,
@@ -588,7 +635,7 @@ class SymmBuffer:
         # W4A8 additionally exposes the L1 topk-weight scratch and the two
         # non-P2P staging areas its layout carries (BF16 L1 output for the
         # BM<64 split path, and the per-token L2 output anchor).
-        if mode in ("w4a8", "wfp4a8"):
+        if (mode == "w4a8" and not self.decode) or mode == "wfp4a8":
             (self.l1_topk_weights,
              self.l1_output,
              self.l2_output) = slices[8:11]
@@ -1246,6 +1293,16 @@ def _w4a8_mega_moe(
                         activation_clamp, fast_math)
         return
 
+    if getattr(sym_buffer, "decode", False):
+        _C.w4a8_decode_mega_moe(
+            y, l1_weights, l2_weights, l1_weights_sf, l2_weights_sf,
+            sym_buffer.buffer, sym_buffer.local_buffer,
+            sym_buffer.handle.buffer_ptrs, sym_buffer.handle.signal_ptrs,
+            sym_buffer.group.rank(), sym_buffer.num_max_tokens_per_rank,
+            num_experts, num_topk, activation_clamp, fast_math, True,
+        )
+        return
+
     _C.w4a8_mega_moe(
         y,
         l1_weights,
@@ -1483,6 +1540,8 @@ def mega_moe_preprocess(
     num_tokens: int,
     is_int8: bool = False,
     mode: str = "w8a8",
+    num_token_non_padded: Optional[torch.Tensor] = None,
+    routed_scaling_factor: float = 1.0,
 ):
     """Fused bf16 -> FP8/INT8 channelwise quantization + topk copy into sym buffer.
 
@@ -1507,6 +1566,13 @@ def mega_moe_preprocess(
                     (1e-6 / rintf) -- do not substitute one for the other.
     """
     if mode == "w4a8":
+        if getattr(sym_buffer, "decode", False):
+            _C.mega_moe_preprocess(
+                x_bf16, topk_idx, topk_weights,
+                sym_buffer.x, sym_buffer.x_sf, sym_buffer.topk_idx, sym_buffer.topk_weights,
+                int(num_tokens), True, num_token_non_padded, float(routed_scaling_factor),
+            )
+            return
         if not hasattr(_C, "mega_moe_preprocess_int8"):
             raise RuntimeError(
                 "W4A8 MegaMoE is not in this build. Rebuild without "

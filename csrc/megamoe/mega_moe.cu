@@ -427,12 +427,11 @@ get_symm_buffer_size_for_mega_moe(
         hidden, intermediate_hidden);
     // decode = true only appends the two decode-only fields at the tail of the
     // local region; every offset the unified LL/HT kernels use is unchanged.
+    const bool use_ring = decode ? false : l1_ring_enabled_for_shape(
+        hidden, intermediate_hidden, num_max_tokens_per_rank);
     const auto local_bytes = get_local_buffer_total_bytes(
         num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
-        hidden, intermediate_hidden, num_sms,
-        l1_ring_enabled_for_shape(hidden, intermediate_hidden,
-                                  num_max_tokens_per_rank),
-        decode);
+        hidden, intermediate_hidden, num_sms, use_ring, decode);
 
     // Slice function (returns tensors that view into ipc_buffer + local_buffer)
     auto slice_fn = pybind11::cpp_function([=](const torch::Tensor& ipc_buffer,
@@ -443,9 +442,7 @@ get_symm_buffer_size_for_mega_moe(
         auto slices = slice_sym_buffers(workspace_base, local_base, num_ranks, num_experts,
                                          num_max_tokens_per_rank, num_topk,
                                          hidden, intermediate_hidden, num_sms,
-                                         l1_ring_enabled_for_shape(hidden, intermediate_hidden,
-                                                                   num_max_tokens_per_rank),
-                                         decode);
+                                         use_ring, decode);
 
         auto device = ipc_buffer.device();
         auto fp8_opts = torch::TensorOptions().dtype(torch::kFloat8_e4m3fn).device(device);
@@ -2125,7 +2122,9 @@ static void mega_moe_preprocess_launch(
     torch::Tensor out_topk_idx,
     torch::Tensor out_topk_weights,
     int64_t rows,
-    bool is_int8 = false) {
+    bool is_int8 = false,
+    c10::optional<torch::Tensor> num_token_non_padded = c10::nullopt,
+    float routed_scaling_factor = 1.0f) {
     mega_moe_check_arch();
     TORCH_CHECK(x_bf16.dim() == 2, "x_bf16 must be 2D");
     TORCH_CHECK(x_bf16.scalar_type() == torch::kBFloat16, "x_bf16 must be BF16");
@@ -2136,6 +2135,12 @@ static void mega_moe_preprocess_launch(
     const bool topk_idx_i64 = (topk_idx.scalar_type() == torch::kInt64);
     const bool topk_weights_bf16 = (topk_weights.scalar_type() == torch::kBFloat16);
 
+    const void* non_padded_ptr = nullptr;
+    bool non_padded_i64 = false;
+    if (num_token_non_padded.has_value() && num_token_non_padded->defined()) {
+        non_padded_ptr = num_token_non_padded->data_ptr();
+        non_padded_i64 = (num_token_non_padded->scalar_type() == torch::kInt64);
+    }
     launch_mega_moe_preprocess(
         x_bf16.data_ptr(),
         topk_idx.data_ptr(),
@@ -2146,7 +2151,7 @@ static void mega_moe_preprocess_launch(
         out_topk_weights.data_ptr<float>(),
         n_rows, hidden, topk,
         topk_idx_i64, topk_weights_bf16,
-        is_int8);
+        is_int8, non_padded_ptr, non_padded_i64, routed_scaling_factor);
 }
 
 // ============================================================================
@@ -2204,6 +2209,7 @@ static int64_t get_hang_record_ptr() {
 #if DG_MEGA_MEGAMOE_W4A8
 namespace deep_gemm::mega::w4a8 {
 void register_w4a8_bindings(pybind11::module& m);
+void register_w4a8_decode_bindings(pybind11::module& m);
 }
 #endif
 #if DG_MEGA_MEGAMOE_W4A8_MLS
@@ -2222,6 +2228,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 
 #if DG_MEGA_MEGAMOE_W4A8
     deep_gemm::mega::w4a8::register_w4a8_bindings(m);
+    deep_gemm::mega::w4a8::register_w4a8_decode_bindings(m);
 #endif
 #if DG_MEGA_MEGAMOE_W4A8_MLS
     deep_gemm::mega::w4a8_mls::register_w4a8_mls_bindings(m);
@@ -2303,5 +2310,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           pybind11::arg("out_fp8"), pybind11::arg("out_scale"),
           pybind11::arg("out_topk_idx"), pybind11::arg("out_topk_weights"),
           pybind11::arg("rows"),
-          pybind11::arg("is_int8") = false);
+          pybind11::arg("is_int8") = false,
+          pybind11::arg("num_token_non_padded") = c10::nullopt,
+          pybind11::arg("routed_scaling_factor") = 1.0f);
 }

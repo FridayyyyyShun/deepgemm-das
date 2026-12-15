@@ -633,7 +633,14 @@ __device__ __forceinline__ uint64_t paged_mqa_fp4_score_window(PagedMqaFp4Args a
                 }
                 continue;
             }
-            const unsigned sf = scales[tile];
+            unsigned sf = scales[tile];
+            if constexpr (!paged_fp4_defer_fallback<Math>) {
+                if (sf == 0) {
+                    const auto bits = payload[tile];
+                    if (((bits[0] | bits[1] | bits[2] | bits[3]) & 0x77777777u) == 0)
+                        sf = 0x7f7f7f7fu;
+                }
+            }
             const int exp = (sf >> (group * 8)) & 255;
             bool fast[Rows], any_fast = false;
 #pragma unroll
@@ -892,7 +899,14 @@ __device__ __forceinline__ uint64_t paged_fp4_score_shared_pages(
             bool active[Tiles];
 #pragma unroll
             for (int tile = 0; tile < Tiles; ++tile) {
-                const unsigned sf = scales[t0 + tile];
+                unsigned sf = scales[t0 + tile];
+                if constexpr (!paged_fp4_defer_fallback<Math>) {
+                    if (sf == 0) {
+                        const auto bits = payload[t0 + tile];
+                        if (((bits[0] | bits[1] | bits[2] | bits[3]) & 0x77777777u) == 0)
+                            sf = 0x7f7f7f7fu;
+                    }
+                }
                 const int exp = (sf >> (8 * group)) & 255;
                 active[tile] = regular && __all(unsigned(exp) - MinExp <= Span);
                 if (!active[tile]) {

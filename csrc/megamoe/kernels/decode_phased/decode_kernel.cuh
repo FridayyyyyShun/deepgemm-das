@@ -285,9 +285,11 @@ template <uint32_t kNumTopk, uint32_t kHidden, uint32_t kIntermediateHidden,
           uint32_t kBlockM,
           DecodeG1Schedule kSchedule = DecodeG1Schedule::Narrow,
           bool kPackScatterRows = true, bool kFuseCompletion = true,
-          bool kIsInt8 = false>
+          bool kIsInt8 = false, bool kIsW4A8 = false,
+          bool kTile256GateUp = false, bool kSmallEPR = false,
+          uint32_t kCTAsPerCU = 0, uint32_t kG2Cols = 256, bool kPeerStore = false, bool kDynamicSched = false>
 __global__ __launch_bounds__((kBlockM == 48 ? 8u : 4u) * kWarpSize,
-                              kBlockM == 48 ? kDecodeBM48CTAsPerCU : 3u)
+                              kCTAsPerCU != 0 ? kCTAsPerCU : (kBlockM == 48 ? kDecodeBM48CTAsPerCU : 3u))
 void mega_moe_fp8_kernel_decode_phased(
     hip_bfloat16* y, const char* l1_weights, const char* l2_weights,
     const float* l1_scales, const float* l2_scales,
@@ -323,7 +325,7 @@ void mega_moe_fp8_kernel_decode_phased(
     constexpr uint32_t kExpertsPerLane =
         (kNumExpertsPerRank != 0)
             ? (kNumExpertsPerRank + kWarpSize - 1) / kWarpSize
-            : static_cast<uint32_t>(kMaxExpertsPerLane);
+            : (kSmallEPR ? 1u : static_cast<uint32_t>(kMaxExpertsPerLane));
     static_assert(kNumExpertsPerRank == 0 || kNumExpertsPerRank <= kMaxExpertsPerRank,
                   "decode specialized instance exceeds kMaxExpertsPerRank");
     // BM48's dynamic scratch (BM*256*sizeof(bf16) = 24 KB) would need 72 KB
@@ -332,7 +334,7 @@ void mega_moe_fp8_kernel_decode_phased(
     // BM48 runs fewer CTAs/CU; this must track the host launch macro's grid
     // size and occupancy check exactly, or the persistent-grid phase barriers
     // (phase_grid_barrier) deadlock against CTAs that never get scheduled.
-    constexpr uint32_t CTAsPerCU = (rows == 48) ? kDecodeBM48CTAsPerCU : 3u;
+    constexpr uint32_t CTAsPerCU = (kCTAsPerCU != 0) ? kCTAsPerCU : ((rows == 48) ? kDecodeBM48CTAsPerCU : 3u);
     // The decode path owns a dedicated single-scale L2 activation buffer, so
     // the group-wise l2_sf_layout used by the unified kernels is untouched.
     constexpr uint32_t kSfStride = 1;
@@ -343,7 +345,7 @@ void mega_moe_fp8_kernel_decode_phased(
     static_assert(intermediate % (kQuantLanes * 8u) == 0);
     static_assert(kBlocks % CTAsPerCU == 0 && kBlocks <= 65535);
     constexpr uint32_t g1_columns = kSchedule == DecodeG1Schedule::Narrow ? 128 : 256;
-    constexpr uint32_t g2_columns = 256;
+    constexpr uint32_t g2_columns = kG2Cols;
     // The combine loop handles 8 BF16 values per lane per int4 chunk.  Step5
     // hidden=4096 gave 8 chunks; V4.1 hidden=5120 needs 10.
     constexpr uint32_t combine_chunks = hidden / (8 * kWarpSize);
@@ -386,6 +388,12 @@ void mega_moe_fp8_kernel_decode_phased(
                                               align_u64(static_cast<uint64_t>(ranks) * sizeof(int64_t), 16));
     phase_profile_stamp(profile, 0);
     if (block == 0) {
+        if constexpr (kDynamicSched) {
+            if (threadIdx.x == 0) {
+                *workspace.get_l1_tile_cursor_ptr() = 0u;
+                *workspace.get_l2_tile_cursor_ptr() = 0u;
+            }
+        }
         if (threadIdx.x < experts_per_rank)
             *workspace.get_expert_recv_count_sum_ptr(threadIdx.x) = 0;
         if (threadIdx.x == 0)
@@ -474,7 +482,7 @@ void mega_moe_fp8_kernel_decode_phased(
                 auto* output = reinterpret_cast<Vector*>(slices.l1_token_buffer.get_data_buffer(output_row));
                 #pragma unroll
                 for (uint32_t i = 0; i < hidden / (16 * kWarpSize); ++i)
-                    __builtin_nontemporal_store(values[i], output + lane + i * kWarpSize);
+                    output[lane + i * kWarpSize] = values[i];
                 if (lane == 0) {
                     *slices.l1_sf_buffer.get_data_buffer<float>(output_row) = scale;
                     auto* metadata = workspace.get_token_src_metadata_ptr(output_row);
@@ -499,10 +507,11 @@ void mega_moe_fp8_kernel_decode_phased(
         auto run_tile = [&](auto columns_tag, const PhaseGemmTile& tile, uint32_t column) {
             constexpr uint32_t columns = decltype(columns_tag)::value;
             decode_pair32::tile<2 * intermediate, hidden, columns, true, false, Waves,
-                                false, false, false, kSfStride, rows, kIsInt8>(
+                                false, false, false, kSfStride, rows, kIsInt8 || kIsW4A8,
+                                kIsW4A8, kTile256GateUp>(
                     reinterpret_cast<const char*>(slices.l1_token_buffer.get_data_buffer(tile.pool_row)),
                     slices.l1_sf_buffer.get_data_buffer<float>(tile.pool_row),
-                    l1_weights + static_cast<uint64_t>(tile.expert) * 2 * intermediate * hidden,
+                    l1_weights + static_cast<uint64_t>(tile.expert) * 2 * intermediate * (kIsW4A8 ? (hidden / 2) : hidden),
                     l1_scales + tile.expert * 2 * intermediate,
                     column, tile.valid_rows, scratch,
                     slices.decode_l1_activation_buffer.get_data_buffer<uint16_t>(tile.pool_row),
@@ -514,10 +523,23 @@ void mega_moe_fp8_kernel_decode_phased(
         const uint32_t remaining = total % kBlocks;
         const uint32_t wide_tasks = kSchedule == DecodeG1Schedule::WideWithNarrowTail && remaining <= kBlocks / 2
             ? total - remaining : total;
-        for (uint32_t index = block; index < wide_tasks; index += kBlocks) {
-            const auto gemm_tile = phase_gemm_tile<kExpertsPerLane>(
-                index, g1_fold, experts_per_rank, g1_columns, rows);
-            run_tile(std::integral_constant<uint32_t, g1_columns>{}, gemm_tile, gemm_tile.column);
+        if constexpr (kDynamicSched) {
+            __shared__ uint32_t s_g1_idx;
+            while (true) {
+                if (threadIdx.x == 0) s_g1_idx = atomicAdd(workspace.get_l1_tile_cursor_ptr(), 1u);
+                __syncthreads();
+                const uint32_t index = s_g1_idx;
+                if (index >= wide_tasks) break;
+                const auto gemm_tile = phase_gemm_tile<kExpertsPerLane>(
+                    index, g1_fold, experts_per_rank, g1_columns, rows);
+                run_tile(std::integral_constant<uint32_t, g1_columns>{}, gemm_tile, gemm_tile.column);
+            }
+        } else {
+            for (uint32_t index = block; index < wide_tasks; index += kBlocks) {
+                const auto gemm_tile = phase_gemm_tile<kExpertsPerLane>(
+                    index, g1_fold, experts_per_rank, g1_columns, rows);
+                run_tile(std::integral_constant<uint32_t, g1_columns>{}, gemm_tile, gemm_tile.column);
+            }
         }
         if constexpr (kSchedule == DecodeG1Schedule::WideWithNarrowTail) {
             if (block < 2 * (total - wide_tasks)) {
@@ -563,7 +585,7 @@ void mega_moe_fp8_kernel_decode_phased(
                 if (h == quant_half) { my_row = resolved; active = true; }
             }
             if (!active) continue;                     // 32-lane half granularity
-            decode_pair32::quantize_decode_l1_rows<intermediate, 1, 3, kSfStride, kQuantLanes, kIsInt8>(
+            decode_pair32::quantize_decode_l1_rows<intermediate, 1, 3, kSfStride, kQuantLanes, kIsInt8 || kIsW4A8>(
                 slices.decode_l1_activation_buffer.get_data_buffer<uint16_t>(my_row),
                 slices.l2_token_buffer.get_data_buffer<uint8_t>(my_row),
                 slices.decode_l2_sf_buffer.get_data_buffer<float>(my_row), 1, 0);
@@ -580,36 +602,85 @@ void mega_moe_fp8_kernel_decode_phased(
             });
         const uint32_t total = g2_fold.total_tiles;
         uint64_t compute_ticks = 0, scatter_ticks = 0;
-        for (uint32_t index = block; index < total; index += kBlocks) {
-            const auto gemm_tile = phase_gemm_tile<kExpertsPerLane>(
-                index, g2_fold, experts_per_rank, g2_columns, rows);
+        __shared__ hip_bfloat16* peer_rows[rows];
+        auto run_g2_tile = [&](auto g2_cols_tag, const PhaseGemmTile& gemm_tile, uint32_t col_base) {
+            constexpr uint32_t cols = decltype(g2_cols_tag)::value;
             const uint64_t compute_begin = phase_profile_clock(profile);
-            constexpr uint32_t math_waves = g2_columns / 32 < Waves ? g2_columns / 32 : Waves;
-            decode_pair32::tile<hidden, intermediate, g2_columns, false, false, math_waves,
-                                false, false, false, kSfStride, rows, kIsInt8>(
-                reinterpret_cast<const char*>(slices.l2_token_buffer.get_data_buffer(gemm_tile.pool_row)),
-                slices.decode_l2_sf_buffer.get_data_buffer<float>(gemm_tile.pool_row),
-                l2_weights + static_cast<uint64_t>(gemm_tile.expert) * hidden * intermediate,
-                l2_scales + gemm_tile.expert * hidden, gemm_tile.column, gemm_tile.valid_rows,
-                scratch, nullptr, nullptr, activation_clamp, fast_math);
-            __syncthreads();
-            const uint64_t scatter_begin = phase_profile_clock(profile);
-            compute_ticks += scatter_begin - compute_begin;
-            constexpr uint32_t row_lanes = g2_columns / 8;
-            constexpr uint32_t rows_per_wave = kPackScatterRows ? kWarpSize / row_lanes : 1;
-            const uint32_t writer_lane = kPackScatterRows ? lane % row_lanes : lane;
-            const uint32_t first_row = wave * rows_per_wave + (kPackScatterRows ? lane / row_lanes : 0);
-            for (uint32_t row = first_row; row < gemm_tile.valid_rows; row += Waves * rows_per_wave) {
-                const auto metadata = *workspace.get_token_src_metadata_ptr(gemm_tile.pool_row + row);
-                const auto* input = reinterpret_cast<const int4*>(scratch + row * g2_columns);
-                auto* output = reinterpret_cast<int4*>(map_peer(
-                    slices.combine_token_buffer.get_data_buffer(metadata.token_idx, metadata.topk_idx),
-                    metadata.rank_idx));
-                if (writer_lane < row_lanes)
-                    output[gemm_tile.column / 8 + writer_lane] = input[writer_lane];
+            constexpr uint32_t math_waves = cols / 32 < Waves ? cols / 32 : Waves;
+            if constexpr (kPeerStore) {
+                if (threadIdx.x < gemm_tile.valid_rows) {
+                    const auto metadata = *workspace.get_token_src_metadata_ptr(gemm_tile.pool_row + threadIdx.x);
+                    peer_rows[threadIdx.x] = reinterpret_cast<hip_bfloat16*>(map_peer(
+                        slices.combine_token_buffer.get_data_buffer(metadata.token_idx, metadata.topk_idx),
+                        metadata.rank_idx));
+                }
+                decode_pair32::tile<hidden, intermediate, cols, false, true, math_waves,
+                                    false, false, false, kSfStride, rows, kIsInt8 || kIsW4A8,
+                                    kIsW4A8, false>(
+                    reinterpret_cast<const char*>(slices.l2_token_buffer.get_data_buffer(gemm_tile.pool_row)),
+                    slices.decode_l2_sf_buffer.get_data_buffer<float>(gemm_tile.pool_row),
+                    l2_weights + static_cast<uint64_t>(gemm_tile.expert) * hidden * (kIsW4A8 ? (intermediate / 2) : intermediate),
+                    l2_scales + gemm_tile.expert * hidden, col_base, gemm_tile.valid_rows,
+                    scratch, nullptr, peer_rows, activation_clamp, fast_math);
+                compute_ticks += phase_profile_clock(profile) - compute_begin;
+            } else {
+                decode_pair32::tile<hidden, intermediate, cols, false, false, math_waves,
+                                    false, false, false, kSfStride, rows, kIsInt8 || kIsW4A8,
+                                    kIsW4A8, false>(
+                    reinterpret_cast<const char*>(slices.l2_token_buffer.get_data_buffer(gemm_tile.pool_row)),
+                    slices.decode_l2_sf_buffer.get_data_buffer<float>(gemm_tile.pool_row),
+                    l2_weights + static_cast<uint64_t>(gemm_tile.expert) * hidden * (kIsW4A8 ? (intermediate / 2) : intermediate),
+                    l2_scales + gemm_tile.expert * hidden, col_base, gemm_tile.valid_rows,
+                    scratch, nullptr, nullptr, activation_clamp, fast_math);
+                __syncthreads();
+                const uint64_t scatter_begin = phase_profile_clock(profile);
+                compute_ticks += scatter_begin - compute_begin;
+                constexpr uint32_t row_lanes = cols / 8;
+                constexpr uint32_t rows_per_wave = kPackScatterRows ? kWarpSize / row_lanes : 1;
+                const uint32_t writer_lane = kPackScatterRows ? lane % row_lanes : lane;
+                const uint32_t first_row = wave * rows_per_wave + (kPackScatterRows ? lane / row_lanes : 0);
+                for (uint32_t row = first_row; row < gemm_tile.valid_rows; row += Waves * rows_per_wave) {
+                    const auto metadata = *workspace.get_token_src_metadata_ptr(gemm_tile.pool_row + row);
+                    const auto* input = reinterpret_cast<const int4*>(scratch + row * cols);
+                    auto* output = reinterpret_cast<int4*>(map_peer(
+                        slices.combine_token_buffer.get_data_buffer(metadata.token_idx, metadata.topk_idx),
+                        metadata.rank_idx));
+                    if (writer_lane < row_lanes)
+                        output[col_base / 8 + writer_lane] = input[writer_lane];
+                }
+                __syncthreads();
+                scatter_ticks += phase_profile_clock(profile) - scatter_begin;
             }
-            __syncthreads();
-            scatter_ticks += phase_profile_clock(profile) - scatter_begin;
+        };
+        const uint32_t g2_rem = total % kBlocks;
+        const uint32_t g2_wide_tasks = (kSchedule == DecodeG1Schedule::WideWithNarrowTail && g2_columns == 256 && g2_rem <= kBlocks / 2)
+            ? total - g2_rem : total;
+        if constexpr (kDynamicSched) {
+            __shared__ uint32_t s_g2_idx;
+            while (true) {
+                if (threadIdx.x == 0) s_g2_idx = atomicAdd(workspace.get_l2_tile_cursor_ptr(), 1u);
+                __syncthreads();
+                const uint32_t index = s_g2_idx;
+                if (index >= g2_wide_tasks) break;
+                const auto gemm_tile = phase_gemm_tile<kExpertsPerLane>(
+                    index, g2_fold, experts_per_rank, g2_columns, rows);
+                run_g2_tile(std::integral_constant<uint32_t, g2_columns>{}, gemm_tile, gemm_tile.column);
+            }
+        } else {
+            for (uint32_t index = block; index < g2_wide_tasks; index += kBlocks) {
+                const auto gemm_tile = phase_gemm_tile<kExpertsPerLane>(
+                    index, g2_fold, experts_per_rank, g2_columns, rows);
+                run_g2_tile(std::integral_constant<uint32_t, g2_columns>{}, gemm_tile, gemm_tile.column);
+            }
+        }
+        if constexpr (kSchedule == DecodeG1Schedule::WideWithNarrowTail && g2_columns == 256) {
+            if (block < 2 * (total - g2_wide_tasks)) {
+                const auto gemm_tile = phase_gemm_tile<kExpertsPerLane>(
+                    g2_wide_tasks + block / 2, g2_fold, experts_per_rank, g2_columns, rows);
+                constexpr uint32_t tail_cols = g2_columns / 2;
+                run_g2_tile(std::integral_constant<uint32_t, tail_cols>{}, gemm_tile,
+                            gemm_tile.column + (block % 2) * tail_cols);
+            }
         }
         phase_profile_value(profile, 10, compute_ticks);
         phase_profile_value(profile, 11, scatter_ticks);

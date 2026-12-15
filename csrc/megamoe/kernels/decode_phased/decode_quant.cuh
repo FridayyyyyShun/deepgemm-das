@@ -51,7 +51,7 @@ __device__ __forceinline__ void quantize_decode_l1_rows(
         uint32_t magnitude = 0;
         #pragma unroll
         for (uint32_t i = 0; i < vectors_per_lane; ++i)
-            loaded[i] = __builtin_nontemporal_load(values + lane + i * Lanes);
+            loaded[i] = values[lane + i * Lanes];
         #pragma unroll
         for (uint32_t i = 0; i < vectors_per_lane; ++i) {
             #pragma unroll

@@ -52,9 +52,22 @@ struct WeightPacket {
     Fragment fragments[4];
 };
 
+// Packed INT4 HIPC N32 weights: half the register footprint of WeightPacket;
+// unpacked on the fly into INT8 fragments right before MFMA.
+struct W4WeightPacket {
+    U32x4 raw[2];
+};
+
 __device__ __forceinline__ void wait_global() {
     __builtin_amdgcn_sched_barrier(0);
     asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
+    __builtin_amdgcn_sched_barrier(0);
+}
+
+template <int Keep>
+__device__ __forceinline__ void wait_global_keep() {
+    __builtin_amdgcn_sched_barrier(0);
+    asm volatile("s_waitcnt vmcnt(%c0)" :: "n"(Keep) : "memory");
     __builtin_amdgcn_sched_barrier(0);
 }
 
@@ -107,6 +120,35 @@ __device__ __forceinline__ void load_weights(
     }
 }
 
+// HIPC N32 packed INT4 weights: [E, K/64, N/32, 4, 32, 8]. One dwordx4 covers
+// both pair=0/1 fragments (8 bytes each before nibble unpack).
+template <int N>
+__device__ __forceinline__ void load_weights(
+    W4WeightPacket& packet, const U32x4& weights, int stage, int n32, int lane) {
+    constexpr int n32_count = N / 32;
+    const int row = lane & 15;
+    const int col_group = lane >> 4;
+    const int n_local = 8 * (row >> 2) + 2 * (row & 3);
+    const int lane_offset = (col_group * 32 + n_local) * 8;
+    const int base_stripe = __builtin_amdgcn_readfirstlane((stage * 2 * n32_count + n32) * 1024);
+    const int next_stripe = base_stripe + n32_count * 1024;
+    asm volatile("buffer_load_dwordx4 %0, %1, %2, %3 offen offset:0"
+                 : "=v"(packet.raw[0])
+                 : "v"(lane_offset), "s"(weights), "s"(base_stripe) : "memory");
+    asm volatile("buffer_load_dwordx4 %0, %1, %2, %3 offen offset:0"
+                 : "=v"(packet.raw[1])
+                 : "v"(lane_offset), "s"(weights), "s"(next_stripe) : "memory");
+}
+
+__device__ __forceinline__ void unpack_w4_fragment(
+    Fragment& fragment, uint32_t first, uint32_t second) {
+    constexpr uint32_t kHighNibble = 0xf0f0f0f0u;
+    fragment.words[0] = static_cast<int32_t>(first & kHighNibble);
+    fragment.words[1] = static_cast<int32_t>((first << 4) & kHighNibble);
+    fragment.words[2] = static_cast<int32_t>(second & kHighNibble);
+    fragment.words[3] = static_cast<int32_t>((second << 4) & kHighNibble);
+}
+
 template <int Offset>
 __device__ __forceinline__ void read_activations(
     uint32_t first_address, uint32_t second_address, Fragment& first, Fragment& second) {
@@ -115,6 +157,20 @@ __device__ __forceinline__ void read_activations(
                  "s_waitcnt lgkmcnt(0)"
                  : "=&v"(first.words), "=&v"(second.words)
                  : "v"(first_address), "v"(second_address), "n"(Offset) : "memory");
+}
+
+template <int Offset>
+__device__ __forceinline__ void issue_ds_read(uint32_t addr, Fragment& dst) {
+    asm volatile("ds_read_b128 %0, %1 offset:%c2"
+                 : "=v"(dst.words)
+                 : "v"(addr), "n"(Offset) : "memory");
+}
+
+template <int Keep>
+__device__ __forceinline__ void wait_lds() {
+    __builtin_amdgcn_sched_barrier(0);
+    asm volatile("s_waitcnt lgkmcnt(%c0)" :: "n"(Keep) : "memory");
+    __builtin_amdgcn_sched_barrier(0);
 }
 
 __device__ __forceinline__ void accumulate(
@@ -137,6 +193,19 @@ __device__ __forceinline__ void accumulate(
         const auto& weight = b.fragments[half * 2 + pair];
         acc[pair] = __builtin_hcu_mmac_i32_16x16x32_i8(a.halves[0], weight.halves[0], acc[pair]);
         acc[pair] = __builtin_hcu_mmac_i32_16x16x32_i8(a.halves[1], weight.halves[1], acc[pair]);
+    }
+}
+
+__device__ __forceinline__ void accumulate(
+    I32x4 (&acc)[2], const Fragment& a, const W4WeightPacket& b, int half) {
+    Fragment unpacked[2];
+    const U32x4& raw = b.raw[half];
+    unpack_w4_fragment(unpacked[0], raw[0], raw[1]);
+    unpack_w4_fragment(unpacked[1], raw[2], raw[3]);
+    #pragma unroll
+    for (int pair = 0; pair < 2; ++pair) {
+        acc[pair] = __builtin_hcu_mmac_i32_16x16x32_i8(a.halves[0], unpacked[pair].halves[0], acc[pair]);
+        acc[pair] = __builtin_hcu_mmac_i32_16x16x32_i8(a.halves[1], unpacked[pair].halves[1], acc[pair]);
     }
 }
 
@@ -192,7 +261,8 @@ __device__ __forceinline__ uint16_t decode_swiglu_bits(
 //   ScaleStride   : stride (in floats) between consecutive rows of a_scale
 template <int N, int K, int Columns, bool GateUp, bool PeerStore = false, int Waves = 16,
           bool WaveLocalA = false, bool SplitK = false, bool NativeStep5 = false,
-          int ScaleStride = 1, int Rows = 16, bool IsInt8 = false>
+          int ScaleStride = 1, int Rows = 16, bool IsInt8 = false,
+          bool IsW4A8 = false, bool Tile256GateUp = false>
 __device__ __forceinline__ void tile(
     const char* matrix_a, const float* a_scale, const char* matrix_b, const float* b_scale,
     int column_base, int valid_rows, hip_bfloat16* scratch, uint16_t* activation,
@@ -224,13 +294,22 @@ __device__ __forceinline__ void tile(
     const int raw_warp_col = local_wave * 32;
     auto weight_column = [&](int band) {
         const int col = band * band_columns + raw_warp_col;
-        return GateUp ? column_base / 2 + col % (Columns / 2) +
-            (col / (Columns / 2)) * (N / 2) : column_base + col;
+        if constexpr (GateUp) {
+            const int logical_col = column_base / 2 + col % (Columns / 2);
+            const int is_up = col / (Columns / 2);
+            if constexpr (Tile256GateUp) {
+                return (logical_col / 256) * 512 + is_up * 256 + (logical_col % 256);
+            } else {
+                return logical_col + is_up * (N / 2);
+            }
+        } else {
+            return column_base + col;
+        }
     };
 
     auto* shared = reinterpret_cast<int8_t*>(scratch) + partition * 2 * activation_bytes;
     const auto lhs = resource(matrix_a, valid_rows * K);
-    const auto rhs = resource(matrix_b, N * K);
+    const auto rhs = resource(matrix_b, IsW4A8 ? (N * (K / 2)) : (N * K));
     const uint32_t lds = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(shared));
     const uint32_t a_first = lds + row * kStepK + (panel ^ (row & 7)) * 16;
     const uint32_t a_second = lds + row * kStepK + ((panel + 4) ^ (row & 7)) * 16;
@@ -238,9 +317,10 @@ __device__ __forceinline__ void tile(
     const uint32_t a_second_hi = lds + (row + 16) * kStepK + ((panel + 4) ^ (row & 7)) * 16;
     const uint32_t a_first_third = lds + (row + 32) * kStepK + (panel ^ (row & 7)) * 16;
     const uint32_t a_second_third = lds + (row + 32) * kStepK + ((panel + 4) ^ (row & 7)) * 16;
-    using Accumulator = std::conditional_t<IsInt8, I32x4, F32x4>;
+    using Accumulator = std::conditional_t<IsInt8 || IsW4A8, I32x4, F32x4>;
+    using Packet = std::conditional_t<IsW4A8, W4WeightPacket, WeightPacket>;
     Accumulator acc[bands][row_halves][2]{};
-    WeightPacket weights[2][bands];
+    Packet weights[2][bands];
     if constexpr (WaveLocalA) {
         if (math_wave) {
             Fragment a[2][2];
@@ -282,42 +362,112 @@ __device__ __forceinline__ void tile(
         stage_activation<K, Rows>(shared, lhs, first_stage, local_wave, lane, valid_rows);
         if (math_wave) {
             #pragma unroll
-            for (int band = 0; band < bands; ++band) {
+            for (int band = 0; band < bands; ++band)
                 load_weights<N>(weights[0][band], rhs, first_stage, weight_column(band) / 32, lane);
+            #pragma unroll
+            for (int band = 0; band < bands; ++band)
                 load_weights<N>(weights[1][band], rhs, first_stage + 1, weight_column(band) / 32, lane);
+            if constexpr (IsW4A8) {
+                wait_global_keep<2 * bands>();
+            } else {
+                wait_global();
             }
+        } else {
+            wait_global();
         }
-        wait_global();
         tile_barrier();
 
         auto execute_stage = [&](auto slot_tag, int stage) {
             constexpr int slot = decltype(slot_tag)::value;
             if (stage + 1 < last_stage)
                 stage_activation<K, Rows>(shared, lhs, stage + 1, local_wave, lane, valid_rows);
-            if (math_wave) {
-                Fragment first[row_halves], second[row_halves];
-                read_activations<slot * activation_bytes>(a_first, a_second, first[0], second[0]);
-                if constexpr (row_halves >= 2)
-                    read_activations<slot * activation_bytes>(a_first_hi, a_second_hi, first[1], second[1]);
-                if constexpr (row_halves == 3)
-                    read_activations<slot * activation_bytes>(a_first_third, a_second_third, first[2], second[2]);
-                #pragma unroll
-                for (int rh = 0; rh < row_halves; ++rh) {
+            if constexpr (IsW4A8) {
+                if (math_wave) {
+                    Fragment first[row_halves], second[row_halves];
+                    issue_ds_read<slot * activation_bytes>(a_first, first[0]);
+                    if constexpr (row_halves >= 2)
+                        issue_ds_read<slot * activation_bytes>(a_first_hi, first[1]);
+                    if constexpr (row_halves == 3)
+                        issue_ds_read<slot * activation_bytes>(a_first_third, first[2]);
+                    issue_ds_read<slot * activation_bytes>(a_second, second[0]);
+                    if constexpr (row_halves >= 2)
+                        issue_ds_read<slot * activation_bytes>(a_second_hi, second[1]);
+                    if constexpr (row_halves == 3)
+                        issue_ds_read<slot * activation_bytes>(a_second_third, second[2]);
+                    wait_lds<row_halves>();
                     #pragma unroll
-                    for (int band = 0; band < bands; ++band)
-                        accumulate(acc[band][rh], first[rh], weights[slot][band], 0);
+                    for (int band = 0; band < bands; ++band) {
+                        Fragment unpacked[2];
+                        const U32x4& raw0 = weights[slot][band].raw[0];
+                        unpack_w4_fragment(unpacked[0], raw0[0], raw0[1]);
+                        unpack_w4_fragment(unpacked[1], raw0[2], raw0[3]);
+                        #pragma unroll
+                        for (int rh = 0; rh < row_halves; ++rh) {
+                            #pragma unroll
+                            for (int pair = 0; pair < 2; ++pair) {
+                                acc[band][rh][pair] = __builtin_hcu_mmac_i32_16x16x32_i8(
+                                    first[rh].halves[0], unpacked[pair].halves[0], acc[band][rh][pair]);
+                                acc[band][rh][pair] = __builtin_hcu_mmac_i32_16x16x32_i8(
+                                    first[rh].halves[1], unpacked[pair].halves[1], acc[band][rh][pair]);
+                            }
+                        }
+                    }
+                    wait_lds<0>();
                     #pragma unroll
-                    for (int band = 0; band < bands; ++band)
-                        accumulate(acc[band][rh], second[rh], weights[slot][band], 1);
+                    for (int band = 0; band < bands; ++band) {
+                        Fragment unpacked[2];
+                        const U32x4& raw1 = weights[slot][band].raw[1];
+                        unpack_w4_fragment(unpacked[0], raw1[0], raw1[1]);
+                        unpack_w4_fragment(unpacked[1], raw1[2], raw1[3]);
+                        #pragma unroll
+                        for (int rh = 0; rh < row_halves; ++rh) {
+                            #pragma unroll
+                            for (int pair = 0; pair < 2; ++pair) {
+                                acc[band][rh][pair] = __builtin_hcu_mmac_i32_16x16x32_i8(
+                                    second[rh].halves[0], unpacked[pair].halves[0], acc[band][rh][pair]);
+                                acc[band][rh][pair] = __builtin_hcu_mmac_i32_16x16x32_i8(
+                                    second[rh].halves[1], unpacked[pair].halves[1], acc[band][rh][pair]);
+                            }
+                        }
+                        if (stage + 2 < last_stage) {
+                            load_weights<N>(weights[slot][band], rhs, stage + 2, weight_column(band) / 32, lane);
+                        }
+                    }
+                    if (stage + 2 < last_stage) {
+                        wait_global_keep<2 * bands>();
+                    } else {
+                        wait_global();
+                    }
+                } else {
+                    wait_global();
                 }
+                tile_barrier();
+            } else {
+                if (math_wave) {
+                    Fragment first[row_halves], second[row_halves];
+                    read_activations<slot * activation_bytes>(a_first, a_second, first[0], second[0]);
+                    if constexpr (row_halves >= 2)
+                        read_activations<slot * activation_bytes>(a_first_hi, a_second_hi, first[1], second[1]);
+                    if constexpr (row_halves == 3)
+                        read_activations<slot * activation_bytes>(a_first_third, a_second_third, first[2], second[2]);
+                    #pragma unroll
+                    for (int rh = 0; rh < row_halves; ++rh) {
+                        #pragma unroll
+                        for (int band = 0; band < bands; ++band)
+                            accumulate(acc[band][rh], first[rh], weights[slot][band], 0);
+                        #pragma unroll
+                        for (int band = 0; band < bands; ++band)
+                            accumulate(acc[band][rh], second[rh], weights[slot][band], 1);
+                    }
+                }
+                wait_global();
+                if (math_wave && stage + 2 < last_stage) {
+                    #pragma unroll
+                    for (int band = 0; band < bands; ++band)
+                        load_weights<N>(weights[slot][band], rhs, stage + 2, weight_column(band) / 32, lane);
+                }
+                tile_barrier();
             }
-            wait_global();
-            if (math_wave && stage + 2 < last_stage) {
-                #pragma unroll
-                for (int band = 0; band < bands; ++band)
-                    load_weights<N>(weights[slot][band], rhs, stage + 2, weight_column(band) / 32, lane);
-            }
-            tile_barrier();
         };
         #pragma unroll 1
         for (int stage = first_stage; stage < last_stage; stage += 2) {
@@ -351,7 +501,7 @@ __device__ __forceinline__ void tile(
     }
     auto epilogue = [&](int band, int rh) {
         Bf16x8 result{};
-        const float scale = a_scale[(row + rh * 16) * ScaleStride];
+        const float scale = a_scale[(row + rh * 16) * ScaleStride] * (IsW4A8 ? (1.0f / 16.0f) : 1.0f);
         const float* ws = b_scale + weight_column(band) + panel * 8;
         #pragma unroll
         for (int c = 0; c < 4; ++c) {

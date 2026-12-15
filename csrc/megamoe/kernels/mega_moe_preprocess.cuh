@@ -88,19 +88,21 @@ __device__ static inline void stage_topk_route(
     const void* __restrict__ topk_weights,
     int64_t* __restrict__ out_topk_idx,
     float* __restrict__ out_topk_weights,
-    const int64_t route_offset) {
+    const int64_t route_offset,
+    const float routed_scaling_factor = 1.0f) {
     if constexpr (TopkIdxI64) {
         out_topk_idx[route_offset] = static_cast<const int64_t*>(topk_idx)[route_offset];
     } else {
         out_topk_idx[route_offset] =
             static_cast<int64_t>(static_cast<const int32_t*>(topk_idx)[route_offset]);
     }
+    float w;
     if constexpr (TopkWeightsBf16) {
-        out_topk_weights[route_offset] =
-            bf16_bits_to_float(static_cast<const uint16_t*>(topk_weights)[route_offset]);
+        w = bf16_bits_to_float(static_cast<const uint16_t*>(topk_weights)[route_offset]);
     } else {
-        out_topk_weights[route_offset] = static_cast<const float*>(topk_weights)[route_offset];
+        w = static_cast<const float*>(topk_weights)[route_offset];
     }
+    out_topk_weights[route_offset] = w * routed_scaling_factor;
 }
 
 // ============================================================================
@@ -121,7 +123,10 @@ void mega_moe_preprocess_kernel(
     float* __restrict__ out_topk_weights,
     const int rows,
     const int hidden,
-    const int topk) {
+    const int topk,
+    const void* __restrict__ num_token_non_padded = nullptr,
+    const bool non_padded_i64 = false,
+    const float routed_scaling_factor = 1.0f) {
 #if !defined(__gfx938__)
     // MegaMoE device code is gfx938-only; empty stub for other archs.
     return;
@@ -139,11 +144,26 @@ void mega_moe_preprocess_kernel(
     const int64_t x_row_offset = static_cast<int64_t>(row) * hidden;
     const int64_t topk_row_offset = static_cast<int64_t>(row) * topk;
 
+    if (num_token_non_padded != nullptr) {
+        const int64_t valid_tokens = non_padded_i64
+            ? *static_cast<const int64_t*>(num_token_non_padded)
+            : static_cast<int64_t>(*static_cast<const int32_t*>(num_token_non_padded));
+        if (row >= valid_tokens) {
+            if (tid < topk) {
+                const int64_t route_offset = topk_row_offset + tid;
+                out_topk_idx[route_offset] = -1;
+                out_topk_weights[route_offset] = 0.0f;
+            }
+            return;
+        }
+    }
+
     // Stage topk idx/weights (first topk threads)
     if (tid < topk) {
         const int64_t route_offset = topk_row_offset + tid;
         stage_topk_route<TopkIdxI64, TopkWeightsBf16>(
-            topk_idx, topk_weights, out_topk_idx, out_topk_weights, route_offset);
+            topk_idx, topk_weights, out_topk_idx, out_topk_weights, route_offset,
+            routed_scaling_factor);
     }
 
     // Pass 1: compute row amax and cache x_bf16 in registers when hidden <= 8192
@@ -303,7 +323,10 @@ static inline void launch_mega_moe_preprocess(
     const int topk,
     const bool topk_idx_i64,
     const bool topk_weights_bf16,
-    const bool is_int8 = false) {
+    const bool is_int8 = false,
+    const void* num_token_non_padded = nullptr,
+    const bool non_padded_i64 = false,
+    const float routed_scaling_factor = 1.0f) {
     constexpr int kThreads = 256;
     TORCH_CHECK(hidden % 8 == 0,
                 "preprocess reads 8 bf16 per thread-step; hidden=", hidden);
@@ -322,7 +345,8 @@ static inline void launch_mega_moe_preprocess(
             topk_idx, topk_weights, \
             static_cast<uint8_t*>(out_fp8), \
             out_scale, out_topk_idx, out_topk_weights, \
-            rows, hidden, topk); \
+            rows, hidden, topk, \
+            num_token_non_padded, non_padded_i64, routed_scaling_factor); \
     } while (0)
 
 #define LAUNCH_PREPROCESS_TOPK(TOPK_I64, TOPK_W_BF16) \
