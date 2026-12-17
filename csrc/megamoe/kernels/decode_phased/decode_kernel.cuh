@@ -287,7 +287,8 @@ template <uint32_t kNumTopk, uint32_t kHidden, uint32_t kIntermediateHidden,
           bool kPackScatterRows = true, bool kFuseCompletion = true,
           bool kIsInt8 = false, bool kIsW4A8 = false,
           bool kTile256GateUp = false, bool kSmallEPR = false,
-          uint32_t kCTAsPerCU = 0, uint32_t kG2Cols = 256, bool kPeerStore = false, bool kDynamicSched = false>
+          uint32_t kCTAsPerCU = 0, uint32_t kG2Cols = 256, bool kPeerStore = false,
+          bool kDynamicSched = false, bool kCompactW4 = false>
 __global__ __launch_bounds__((kBlockM == 48 ? 8u : 4u) * kWarpSize,
                               kCTAsPerCU != 0 ? kCTAsPerCU : (kBlockM == 48 ? kDecodeBM48CTAsPerCU : 3u))
 void mega_moe_fp8_kernel_decode_phased(
@@ -309,6 +310,9 @@ void mega_moe_fp8_kernel_decode_phased(
         ? kNumRanks : static_cast<uint32_t>(num_ranks);
     constexpr uint32_t topk = kNumTopk;
     constexpr uint32_t rows = kBlockM;
+    static_assert(!kCompactW4 || (kIsW4A8 && kIsInt8 && kTile256GateUp && kSmallEPR &&
+                  kDynamicSched && !kPeerStore && kSchedule == DecodeG1Schedule::Wide &&
+                  (topk == 6 || topk == 3) && (rows == 32 || rows == 48 || rows == 16) && kG2Cols == 256 && hidden == 5120 && intermediate == 2304));
     // BM48's A-stage LDS layout needs 48/8=6 waves of 8-row groups minimum,
     // and the G1/G2 tile width (128/256) must divide evenly by
     // waves_per_partition*32 (decode_tile.cuh's `band_columns`) or columns get
@@ -390,6 +394,7 @@ void mega_moe_fp8_kernel_decode_phased(
     if (block == 0) {
         if constexpr (kDynamicSched) {
             if (threadIdx.x == 0) {
+                if constexpr (kCompactW4) *workspace.get_dispatch_chunk_cursor_ptr() = 0u;
                 *workspace.get_l1_tile_cursor_ptr() = 0u;
                 *workspace.get_l2_tile_cursor_ptr() = 0u;
             }
@@ -419,25 +424,77 @@ void mega_moe_fp8_kernel_decode_phased(
     const uint32_t source_start = source_inclusive - source_count;
     const uint32_t total_source_tokens = __shfl(source_inclusive, kWarpSize - 1, kWarpSize);
 
-    // Reserve compact expert rows. The route table only holds each source
-    // token's local expert and ordinal, so no per-source expert histograms,
-    // arrival counters or ready queues are produced.
-    for (uint32_t index = block + wave * kBlocks; index < total_source_tokens; index += kBlocks * Waves) {
-        const auto source = phase_source_token(index, source_start, source_count, ranks);
-        const uint64_t route_base =
-            (static_cast<uint64_t>(source.rank) * num_max_tokens_per_rank + source.token) * topk;
-        if (lane < topk) {
-            auto* source_ids = reinterpret_cast<const int64_t*>(map_peer(
-                slices.input_topk_idx_buffer.get_data_buffer(source.token), source.rank));
-            const int64_t expert = source_ids[lane] - static_cast<int64_t>(rank_idx) * experts_per_rank;
-            uint64_t descriptor = UINT64_MAX;
-            if (expert >= 0 && expert < experts_per_rank) {
-                auto* count = reinterpret_cast<uint32_t*>(workspace.get_expert_recv_count_sum_ptr(expert));
-                const uint32_t ordinal = __hip_atomic_fetch_add(count, 1u,
-                    __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-                descriptor = (static_cast<uint64_t>(expert) << 32) | ordinal;
+    if constexpr (kCompactW4) {
+        // Pack several source tokens per wave. A single ticket reserves a dense
+        // list of tokens that hit this destination; keep all top-k positions.
+        // Each hit row still occupies topk uint64_t words in decode_route_buffer.
+        // High word: source[8], token[24]. Low: expert[8], ordinal[24]
+        // or UINT32_MAX for a miss. The host bounds both 24-bit fields.
+        constexpr uint32_t kBatch = 4;
+        static_assert(kBatch * topk <= kWarpSize);
+        const uint32_t packed_src = lane / topk;
+        const uint32_t packed_k = lane % topk;
+        uint32_t max_count = source_count;
+        #pragma unroll
+        for (int off = 32; off; off >>= 1)
+            max_count = max(max_count, __shfl_xor(max_count, off, kWarpSize));
+        const uint32_t batches = ceil_div_u32(max_count, kBatch) * ranks;
+        for (uint32_t g = block + wave * kBlocks; g < batches; g += kBlocks * Waves) {
+            const uint32_t batch = g / ranks;
+            const uint32_t r0 = g - batch * ranks;
+            const uint32_t src = (r0 + rank_idx >= ranks) ? r0 + rank_idx - ranks : r0 + rank_idx;
+            const uint32_t token = batch * kBatch + packed_src;
+            const uint32_t limit = __shfl(source_count, src, kWarpSize);
+            const bool active = packed_src < kBatch && token < limit;
+            uint32_t code = UINT32_MAX;
+            if (active) {
+                const auto* ptr = reinterpret_cast<const int64_t*>(map_peer(
+                    slices.input_topk_idx_buffer.get_data_buffer(token), src));
+                const int64_t eid = ptr[packed_k] - static_cast<int64_t>(rank_idx) * experts_per_rank;
+                if (eid >= 0 && eid < experts_per_rank) {
+                    auto* count = reinterpret_cast<uint32_t*>(workspace.get_expert_recv_count_sum_ptr(eid));
+                    const uint32_t ordinal = __hip_atomic_fetch_add(count, 1u,
+                        __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                    code = (static_cast<uint32_t>(eid) << 24) | ordinal;
+                }
             }
-            routes[route_base + lane] = descriptor;
+            const uint64_t mask = __ballot(code != UINT32_MAX);
+            if (!mask) continue;
+            const bool keep = packed_src < kBatch &&
+                ((mask >> (packed_src * topk)) & ((1ull << topk) - 1ull)) != 0;
+            const uint64_t heads = __ballot(keep && packed_k == 0);
+            uint32_t ticket = 0;
+            if (lane == 0)
+                ticket = __hip_atomic_fetch_add(workspace.get_dispatch_chunk_cursor_ptr(),
+                    static_cast<uint32_t>(__popcll(heads)), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            ticket = __shfl(ticket, 0, kWarpSize);
+            if (keep) {
+                const uint32_t pos = ticket + __popcll(heads & ((1ull << (packed_src * topk)) - 1ull));
+                const uint32_t origin = (src << 24) | token;
+                routes[pos * topk + packed_k] = (static_cast<uint64_t>(origin) << 32) | code;
+            }
+        }
+    } else {
+        // Reserve compact expert rows. The route table only holds each source
+        // token's local expert and ordinal, so no per-source expert histograms,
+        // arrival counters or ready queues are produced.
+        for (uint32_t index = block + wave * kBlocks; index < total_source_tokens; index += kBlocks * Waves) {
+            const auto source = phase_source_token(index, source_start, source_count, ranks);
+            const uint64_t route_base =
+                (static_cast<uint64_t>(source.rank) * num_max_tokens_per_rank + source.token) * topk;
+            if (lane < topk) {
+                auto* source_ids = reinterpret_cast<const int64_t*>(map_peer(
+                    slices.input_topk_idx_buffer.get_data_buffer(source.token), source.rank));
+                const int64_t expert = source_ids[lane] - static_cast<int64_t>(rank_idx) * experts_per_rank;
+                uint64_t descriptor = UINT64_MAX;
+                if (expert >= 0 && expert < experts_per_rank) {
+                    auto* count = reinterpret_cast<uint32_t*>(workspace.get_expert_recv_count_sum_ptr(expert));
+                    const uint32_t ordinal = __hip_atomic_fetch_add(count, 1u,
+                        __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                    descriptor = (static_cast<uint64_t>(expert) << 32) | ordinal;
+                }
+                routes[route_base + lane] = descriptor;
+            }
         }
     }
     phase_grid_barrier<kBlocks>(workspace.template get_grid_sync_count_ptr<0>());
@@ -452,13 +509,23 @@ void mega_moe_fp8_kernel_decode_phased(
                 return static_cast<uint32_t>(*workspace.get_expert_recv_count_sum_ptr(e));
             });
         using Vector = int32_t __attribute__((vector_size(16)));
-        for (uint32_t index = block + wave * kBlocks; index < total_source_tokens; index += kBlocks * Waves) {
-            const auto source = phase_source_token(index, source_start, source_count, ranks);
-            const uint64_t route_base =
-                (static_cast<uint64_t>(source.rank) * num_max_tokens_per_rank + source.token) * topk;
-            const uint64_t destination_route = lane < topk ? routes[route_base + lane] : UINT64_MAX;
-            const bool has_local_expert = __ballot(lane < topk && destination_route != UINT64_MAX) != 0;
-            if (!has_local_expert) continue;
+        const uint32_t active_tokens = kCompactW4
+            ? *workspace.get_dispatch_chunk_cursor_ptr() : total_source_tokens;
+        for (uint32_t index = block + wave * kBlocks; index < active_tokens; index += kBlocks * Waves) {
+            PhaseSourceToken source;
+            uint64_t destination_route;
+            if constexpr (kCompactW4) {
+                destination_route = lane < topk ? routes[index * topk + lane] : 0;
+                const uint32_t origin = __shfl(static_cast<uint32_t>(destination_route >> 32), 0, kWarpSize);
+                source = {origin >> 24, origin & 0x00ffffffu};
+            } else {
+                source = phase_source_token(index, source_start, source_count, ranks);
+                const uint64_t route_base =
+                    (static_cast<uint64_t>(source.rank) * num_max_tokens_per_rank + source.token) * topk;
+                destination_route = lane < topk ? routes[route_base + lane] : UINT64_MAX;
+                const bool has_local_expert = __ballot(lane < topk && destination_route != UINT64_MAX) != 0;
+                if (!has_local_expert) continue;
+            }
             const auto* input = reinterpret_cast<const Vector*>(map_peer(
                 slices.input_token_buffer.get_data_buffer(source.token), source.rank));
             const auto* input_scale = reinterpret_cast<const float*>(map_peer(
@@ -472,11 +539,18 @@ void mega_moe_fp8_kernel_decode_phased(
             #pragma unroll
             for (uint32_t k = 0; k < topk; ++k) {
                 const uint32_t lower = __shfl(static_cast<uint32_t>(destination_route), k, kWarpSize);
-                const uint32_t upper = __shfl(static_cast<uint32_t>(destination_route >> 32), k, kWarpSize);
-                const uint64_t destination = (static_cast<uint64_t>(upper) << 32) | lower;
-                if (destination == UINT64_MAX) continue;
-                const uint32_t expert = destination >> 32;
-                const uint32_t ordinal = static_cast<uint32_t>(destination);
+                uint32_t expert, ordinal;
+                if constexpr (kCompactW4) {
+                    if (lower == UINT32_MAX) continue;
+                    expert = lower >> 24;
+                    ordinal = lower & 0x00ffffffu;
+                } else {
+                    const uint32_t upper = __shfl(static_cast<uint32_t>(destination_route >> 32), k, kWarpSize);
+                    const uint64_t destination = (static_cast<uint64_t>(upper) << 32) | lower;
+                    if (destination == UINT64_MAX) continue;
+                    expert = destination >> 32;
+                    ordinal = static_cast<uint32_t>(destination);
+                }
                 const uint32_t output_row =
                     expert_fold_lookup<kExpertsPerLane>(fan_out_fold.pool_start, expert) + ordinal;
                 auto* output = reinterpret_cast<Vector*>(slices.l1_token_buffer.get_data_buffer(output_row));
@@ -496,6 +570,16 @@ void mega_moe_fp8_kernel_decode_phased(
     phase_grid_barrier<kBlocks>(workspace.template get_grid_sync_count_ptr<0>());
     phase_profile_stamp(profile, 2);
 
+    // Keep block offsets, scheduling, and occupancy. Only trim the work
+    // inside the final tile of each expert, including the G2 epilogue.
+    auto select_rows = [&](uint32_t valid, auto run) {
+        if constexpr (kCompactW4 && rows > 16) {
+            if (valid <= 16) return run(std::integral_constant<int, 16>{});
+            if constexpr (rows == 48) if (valid <= 32) return run(std::integral_constant<int, 32>{});
+        }
+        return run(std::integral_constant<int, rows>{});
+    };
+
     const uint64_t g1_begin = phase_profile_clock(profile);
     {
         const auto g1_fold = decode_expert_tile_fold<kExpertsPerLane>(
@@ -506,16 +590,19 @@ void mega_moe_fp8_kernel_decode_phased(
         const uint32_t total = g1_fold.total_tiles;
         auto run_tile = [&](auto columns_tag, const PhaseGemmTile& tile, uint32_t column) {
             constexpr uint32_t columns = decltype(columns_tag)::value;
-            decode_pair32::tile<2 * intermediate, hidden, columns, true, false, Waves,
-                                false, false, false, kSfStride, rows, kIsInt8 || kIsW4A8,
-                                kIsW4A8, kTile256GateUp>(
-                    reinterpret_cast<const char*>(slices.l1_token_buffer.get_data_buffer(tile.pool_row)),
-                    slices.l1_sf_buffer.get_data_buffer<float>(tile.pool_row),
-                    l1_weights + static_cast<uint64_t>(tile.expert) * 2 * intermediate * (kIsW4A8 ? (hidden / 2) : hidden),
-                    l1_scales + tile.expert * 2 * intermediate,
-                    column, tile.valid_rows, scratch,
-                    slices.decode_l1_activation_buffer.get_data_buffer<uint16_t>(tile.pool_row),
-                    nullptr, activation_clamp, fast_math);
+            select_rows(tile.valid_rows, [&](auto row_tag) {
+                constexpr int tile_rows = decltype(row_tag)::value;
+                decode_pair32::tile<2 * intermediate, hidden, columns, true, false, Waves,
+                                    false, false, false, kSfStride, tile_rows, kIsInt8 || kIsW4A8,
+                                    kIsW4A8, kTile256GateUp, kCompactW4>(
+                        reinterpret_cast<const char*>(slices.l1_token_buffer.get_data_buffer(tile.pool_row)),
+                        slices.l1_sf_buffer.get_data_buffer<float>(tile.pool_row),
+                        l1_weights + static_cast<uint64_t>(tile.expert) * 2 * intermediate * (kIsW4A8 ? (hidden / 2) : hidden),
+                        l1_scales + tile.expert * 2 * intermediate,
+                        column, tile.valid_rows, scratch,
+                        slices.decode_l1_activation_buffer.get_data_buffer<uint16_t>(tile.pool_row),
+                        nullptr, activation_clamp, fast_math);
+            });
             // Narrow tiles exchange gate/up through LDS. Wide tiles pair
             // gate and up inside each wave's registers.
             if constexpr (columns < 2 * Waves * 32) __syncthreads();
@@ -624,14 +711,17 @@ void mega_moe_fp8_kernel_decode_phased(
                     scratch, nullptr, peer_rows, activation_clamp, fast_math);
                 compute_ticks += phase_profile_clock(profile) - compute_begin;
             } else {
-                decode_pair32::tile<hidden, intermediate, cols, false, false, math_waves,
-                                    false, false, false, kSfStride, rows, kIsInt8 || kIsW4A8,
-                                    kIsW4A8, false>(
-                    reinterpret_cast<const char*>(slices.l2_token_buffer.get_data_buffer(gemm_tile.pool_row)),
-                    slices.decode_l2_sf_buffer.get_data_buffer<float>(gemm_tile.pool_row),
-                    l2_weights + static_cast<uint64_t>(gemm_tile.expert) * hidden * (kIsW4A8 ? (intermediate / 2) : intermediate),
-                    l2_scales + gemm_tile.expert * hidden, col_base, gemm_tile.valid_rows,
-                    scratch, nullptr, nullptr, activation_clamp, fast_math);
+                select_rows(gemm_tile.valid_rows, [&](auto row_tag) {
+                    constexpr int tile_rows = decltype(row_tag)::value;
+                    decode_pair32::tile<hidden, intermediate, cols, false, false, math_waves,
+                                        false, false, false, kSfStride, tile_rows, kIsInt8 || kIsW4A8,
+                                        kIsW4A8, false, kCompactW4>(
+                        reinterpret_cast<const char*>(slices.l2_token_buffer.get_data_buffer(gemm_tile.pool_row)),
+                        slices.decode_l2_sf_buffer.get_data_buffer<float>(gemm_tile.pool_row),
+                        l2_weights + static_cast<uint64_t>(gemm_tile.expert) * hidden * (kIsW4A8 ? (intermediate / 2) : intermediate),
+                        l2_scales + gemm_tile.expert * hidden, col_base, gemm_tile.valid_rows,
+                        scratch, nullptr, nullptr, activation_clamp, fast_math);
+                });
                 __syncthreads();
                 const uint64_t scatter_begin = phase_profile_clock(profile);
                 compute_ticks += scatter_begin - compute_begin;

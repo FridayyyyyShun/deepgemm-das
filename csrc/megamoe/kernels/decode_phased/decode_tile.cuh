@@ -87,7 +87,7 @@ __device__ __forceinline__ U32x4 resource(const void* base, uint32_t bytes) {
 
 // Async DMA of one 16-byte A panel into LDS with a bank-confusing layout.
 // Waves whose 8-row group is entirely outside valid_rows issue nothing.
-template <int K, int Rows>
+template <int K, int Rows, int Slots = 2>
 __device__ __forceinline__ void stage_activation(
     int8_t* shared, const U32x4& input, int stage, int wave, int lane, int valid_rows) {
     if (wave * 8 >= valid_rows) return;
@@ -96,7 +96,7 @@ __device__ __forceinline__ void stage_activation(
     const int panel = ((lane & 7) ^ row_group) * 16;
     const int offset = (wave * 8 + row_group) * K + stage * kStepK + panel;
     constexpr int activation_bytes = Rows * kStepK;
-    auto* lds = shared + (stage % 2) * activation_bytes + wave * 1024;
+    auto* lds = shared + (stage % Slots) * activation_bytes + wave * 1024;
     __builtin_amdgcn_raw_buffer_load_lds(input,
         (__attribute__((address_space(3))) int*)lds, 16, offset, 0, 0, 0);
 }
@@ -262,7 +262,7 @@ __device__ __forceinline__ uint16_t decode_swiglu_bits(
 template <int N, int K, int Columns, bool GateUp, bool PeerStore = false, int Waves = 16,
           bool WaveLocalA = false, bool SplitK = false, bool NativeStep5 = false,
           int ScaleStride = 1, int Rows = 16, bool IsInt8 = false,
-          bool IsW4A8 = false, bool Tile256GateUp = false>
+          bool IsW4A8 = false, bool Tile256GateUp = false, bool PairedK = false>
 __device__ __forceinline__ void tile(
     const char* matrix_a, const float* a_scale, const char* matrix_b, const float* b_scale,
     int column_base, int valid_rows, hip_bfloat16* scratch, uint16_t* activation,
@@ -320,7 +320,7 @@ __device__ __forceinline__ void tile(
     using Accumulator = std::conditional_t<IsInt8 || IsW4A8, I32x4, F32x4>;
     using Packet = std::conditional_t<IsW4A8, W4WeightPacket, WeightPacket>;
     Accumulator acc[bands][row_halves][2]{};
-    Packet weights[2][bands];
+    Packet weights[PairedK ? 4 : 2][bands];
     if constexpr (WaveLocalA) {
         if (math_wave) {
             Fragment a[2][2];
@@ -357,6 +357,86 @@ __device__ __forceinline__ void tile(
                 execute(std::integral_constant<int, 0>{}, stage);
                 execute(std::integral_constant<int, 1>{}, stage + 1);
             }
+        }
+    } else if constexpr (PairedK) {
+        // The scatter scratch is BM * 256 * 2 bytes. Reuse it for
+        // four A panels of Rows * 128 bytes until the last K pair retires.
+        static_assert(IsW4A8 && IsInt8 && !PeerStore && !SplitK && !WaveLocalA);
+        static_assert(Columns == 256 && ((Waves == 8 && bands == 1) || (Waves == 4 && bands == 2)));
+        static_assert(stages >= 4 && stages % 2 == 0);
+        auto prefetch_b = [&](auto slot_tag, int stage) {
+            constexpr int slot = decltype(slot_tag)::value;
+            #pragma unroll
+            for (int b = 0; b < bands; ++b)
+                load_weights<N>(weights[slot][b], rhs, stage, weight_column(b) / 32, lane);
+        };
+        auto multiply = [&](auto slot_tag) {
+            constexpr int offset = decltype(slot_tag)::value * activation_bytes;
+            Fragment a[2][row_halves];
+            issue_ds_read<offset>(a_first, a[0][0]);
+            if constexpr (row_halves >= 2) issue_ds_read<offset>(a_first_hi, a[0][1]);
+            if constexpr (row_halves >= 3) issue_ds_read<offset>(a_first_third, a[0][2]);
+            issue_ds_read<offset>(a_second, a[1][0]);
+            if constexpr (row_halves >= 2) issue_ds_read<offset>(a_second_hi, a[1][1]);
+            if constexpr (row_halves >= 3) issue_ds_read<offset>(a_second_third, a[1][2]);
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                if (h == 0) wait_lds<row_halves>();
+                else wait_lds<0>();
+                #pragma unroll
+                for (int b = 0; b < bands; ++b) {
+                    const auto& raw = weights[decltype(slot_tag)::value][b].raw[h];
+                    Fragment unpacked[2];
+                    unpack_w4_fragment(unpacked[0], raw[0], raw[1]);
+                    unpack_w4_fragment(unpacked[1], raw[2], raw[3]);
+                    #pragma unroll
+                    for (int r = 0; r < row_halves; ++r) {
+                        #pragma unroll
+                        for (int p = 0; p < 2; ++p) {
+                            auto& sum = acc[b][r][p];
+                            sum = __builtin_hcu_mmac_i32_16x16x32_i8(
+                                a[h][r].halves[0], unpacked[p].halves[0], sum);
+                            sum = __builtin_hcu_mmac_i32_16x16x32_i8(
+                                a[h][r].halves[1], unpacked[p].halves[1], sum);
+                        }
+                    }
+                }
+            }
+        };
+        auto prefetch_a_pair = [&](int k) {
+            stage_activation<K, Rows, 4>(shared, lhs, k, local_wave, lane, valid_rows);
+            stage_activation<K, Rows, 4>(shared, lhs, k + 1, local_wave, lane, valid_rows);
+        };
+        constexpr auto s0 = std::integral_constant<int, 0>{};
+        constexpr auto s1 = std::integral_constant<int, 1>{};
+        constexpr auto s2 = std::integral_constant<int, 2>{};
+        constexpr auto s3 = std::integral_constant<int, 3>{};
+        prefetch_a_pair(0);
+        prefetch_b(s0, 0);
+        prefetch_b(s1, 1);
+        prefetch_b(s2, 2);
+        prefetch_b(s3, 3);
+        // The last two B packets issue exactly four VMEM reads per band. Earlier
+        // loads (including both A panels) must retire before the barrier.
+        wait_global_keep<4 * bands>();
+        tile_barrier();
+        auto execute_pair = [&](auto lo, auto hi, int k) {
+            if (k + 2 < stages) prefetch_a_pair(k + 2);
+            multiply(lo);
+            if (k + 4 < stages) prefetch_b(lo, k + 4);
+            multiply(hi);
+            if (k + 4 < stages) {
+                prefetch_b(hi, k + 5);
+                wait_global_keep<4 * bands>();
+            } else {
+                wait_global();
+            }
+            tile_barrier();
+        };
+        #pragma unroll 1
+        for (int k = 0; k < stages; k += 4) {
+            execute_pair(s0, s1, k);
+            if (k + 2 < stages) execute_pair(s2, s3, k + 2);
         }
     } else {
         stage_activation<K, Rows>(shared, lhs, first_stage, local_wave, lane, valid_rows);
