@@ -783,6 +783,39 @@ static void mega_moe_check_arch() {
     (void)mega_moe_check_arch_and_get_sms();
 }
 
+// The overlapped phased schedule reuses three cursors, the L1 arrivals
+// and the L2 masks for its work queues. Its completion already resets the
+// receive counts. All remaining state here is rank-local.
+__global__ void clean_unified_buffer_kernel(HCUMegaMoeWorkspace<> workspace) {
+    const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid == 0) {
+        *workspace.get_dispatch_chunk_cursor_ptr() = 0;
+        *workspace.get_l1_tile_cursor_ptr() = 0;
+        *workspace.get_l2_tile_cursor_ptr() = 0;
+    }
+    // Shared buffers have a full, non-ring L1 pool.
+    for (uint32_t i = tid; i < workspace.num_max_pool_blocks; i += gridDim.x * blockDim.x) {
+        *workspace.get_l1_arrival_count_ptr(i) = 0;
+        *workspace.get_l2_arrival_mask_ptr(i) = 0;
+    }
+}
+
+static void clean_unified_buffer(const torch::Tensor& local_buffer, int ranks, int experts,
+                                 int capacity, int topk) {
+    TORCH_CHECK(local_buffer.is_cuda() && local_buffer.is_contiguous() &&
+                local_buffer.scalar_type() == torch::kInt8 && ranks > 0 && experts > 0 &&
+                experts % ranks == 0 && capacity > 0 && topk > 0, "Invalid shared MegaMoE buffer");
+    const HCUMegaMoeWorkspace<> ws(nullptr, local_buffer.data_ptr(), ranks, experts, capacity,
+                                   topk, kNumSMs, false);
+    TORCH_CHECK(ws.get_local_num_bytes() <= local_buffer.nbytes(), "Insufficient local MegaMoE space");
+    const c10::cuda::CUDAGuard guard(local_buffer.device());
+    constexpr uint32_t threads = 256;
+    const uint32_t blocks = constexpr_min(ceil_div_u32(ws.num_max_pool_blocks, threads), kNumSMs);
+    hipLaunchKernelGGL(clean_unified_buffer_kernel, dim3(blocks), dim3(threads), 0,
+                       at::cuda::getCurrentCUDAStream().stream(), ws);
+    DG_HIP_CHECK(hipGetLastError());
+}
+
 static std::tuple<int64_t, int64_t, pybind11::object>
 get_symm_buffer_size_for_mega_moe(
     int num_ranks, int num_experts,
@@ -809,12 +842,13 @@ get_symm_buffer_size_for_mega_moe(
     if (decode && hidden == 5120 && intermediate_hidden == 2304 &&
         decode_pair32::packet_dispatch(num_topk, num_experts / num_ranks, num_ranks, num_max_tokens_per_rank))
         ipc_bytes += decode_pair32::DispatchPackets::bytes(num_max_tokens_per_rank);
+    // Phased always uses a full L1 pool. Both kernels must see the same
+    // input_topk_weights offset, including on eager calls to a shared buffer.
+    const bool ring = !decode && l1_ring_enabled_for_shape(
+        hidden, intermediate_hidden, num_max_tokens_per_rank);
     const auto local_bytes = get_local_buffer_total_bytes(
         num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
-        hidden, intermediate_hidden, num_sms,
-        l1_ring_enabled_for_shape(hidden, intermediate_hidden,
-                                  num_max_tokens_per_rank),
-        decode);
+        hidden, intermediate_hidden, num_sms, ring, decode);
 
     // Slice function (returns tensors that view into ipc_buffer + local_buffer)
     auto slice_fn = pybind11::cpp_function([=](const torch::Tensor& ipc_buffer,
@@ -824,10 +858,7 @@ get_symm_buffer_size_for_mega_moe(
         uint8_t* workspace_base = get_workspace_base(ipc_base, num_ranks);
         auto slices = slice_sym_buffers(workspace_base, local_base, num_ranks, num_experts,
                                          num_max_tokens_per_rank, num_topk,
-                                         hidden, intermediate_hidden, num_sms,
-                                         l1_ring_enabled_for_shape(hidden, intermediate_hidden,
-                                                                   num_max_tokens_per_rank),
-                                         decode);
+                                         hidden, intermediate_hidden, num_sms, ring, decode);
 
         auto device = ipc_buffer.device();
         auto fp8_opts = torch::TensorOptions().dtype(torch::kFloat8_e4m3fn).device(device);
@@ -940,7 +971,8 @@ static void fp8_mega_moe_launch(
     bool is_int8 = false,
     int64_t tokens_all_ranks = -1,
     bool decode_buffer = false,
-    bool clamp_after_silu = false) {
+    bool clamp_after_silu = false,
+    pybind11::handle capture_vote = {}) {
     init_dbug_level_from_env();
     TORCH_CHECK(y.is_cuda() && l1_weights.is_cuda() && l2_weights.is_cuda(),
                 "Tensors must be CUDA");
@@ -955,6 +987,8 @@ static void fp8_mega_moe_launch(
         TORCH_CHECK(l2_weights.scalar_type() == torch::kFloat8_e4m3fn, "l2_weights must be FP8");
     }
 
+    TORCH_CHECK(y.size(0) <= num_max_tokens_per_rank,
+                "MegaMoE token count exceeds buffer capacity: ", y.size(0), " > ", num_max_tokens_per_rank);
     const int num_tokens = static_cast<int>(y.size(0));
     const int hidden = static_cast<int>(y.size(1));
     const int num_ranks = static_cast<int>(sym_buffer_ptrs.size());
@@ -1162,7 +1196,7 @@ static void fp8_mega_moe_launch(
     const uint32_t num_max_pool_tokens = get_num_max_pool_tokens(
         num_ranks, static_cast<uint32_t>(num_max_tokens_per_rank), num_topk,
         num_experts_per_rank);
-    const bool use_ring_buffer =
+    const bool use_ring_buffer = !decode_buffer &&
         l1_ring_enabled_for_shape(hidden, intermediate_hidden,
                                   num_max_tokens_per_rank) &&
         num_max_pool_tokens > get_l1_ring_activation_pool_tokens();
@@ -1241,38 +1275,35 @@ static void fp8_mega_moe_launch(
     // The phased backend needs its own workspace tail. Uncompressed FP8
     // pair32 also works with a unified-only buffer, including in ring mode.
     //
-    // Initial ON/OFF state:
-    //   MEGAMOE_W8A8_DECODE_OPT_ENABLE=1  force ON
-    //   MEGAMOE_W8A8_DECODE_OPT_ENABLE=0  force OFF
-    //   unset/empty              auto: ON when num_max_tokens_per_rank is
-    //                            <= MEGAMOE_W8A8_DECODE_OPT_THRESHOLD (256)
-    // After that the usual shape/topology/weight checks decide whether the
-    // compiled decode instance can actually run.
-    //   MEGAMOE_W8A8_DECODE_OPT_THRESHOLD  auto-enable capacity threshold (256)
-    //   DG_MEGA_DECODE_MAX_CAP           advisory warning bound (256)
-    //   DG_MEGA_DECODE_VARIANT           "phased" = Step5 baseline, default =
-    //                                    the best measured Step5 schedule
-    //                                    (packed-row scatter + fused completion)
+    // Explicit settings bypass both the stream query and the token cutoff.
+    // In auto mode the decision is recorded in the graph, never on replay.
     const char* decode_env = std::getenv("MEGAMOE_W8A8_DECODE_OPT_ENABLE");
-    const bool decode_env_set =
-        decode_env != nullptr && decode_env[0] != '\0';
-    const bool decode_env_on =
-        decode_env_set && std::atoi(decode_env) != 0;
-    const char* decode_threshold_env =
-        std::getenv("MEGAMOE_W8A8_DECODE_OPT_THRESHOLD");
-    int64_t decode_threshold = 256;
-    if (decode_threshold_env != nullptr) {
-        char* end = nullptr;
-        const long long parsed =
-            std::strtoll(decode_threshold_env, &end, 10);
-        if (end != decode_threshold_env && *end == '\0' && parsed >= 0) {
-            decode_threshold = static_cast<int64_t>(parsed);
+    const bool auto_decode = !decode_env || !*decode_env;
+    bool decode_requested = !auto_decode && std::strcmp(decode_env, "1") == 0;
+    bool capturing = false;
+    if (auto_decode && decode_buffer) {
+        hipStreamCaptureStatus status;
+        DG_HIP_CHECK(hipStreamIsCapturing(stream, &status));
+        capturing = status == hipStreamCaptureStatusActive;
+        if (capturing) {
+            int64_t threshold = 256;
+            if (const char* value = std::getenv("MEGAMOE_W8A8_DECODE_OPT_THRESHOLD")) {
+                char* end = nullptr;
+                const auto parsed = std::strtoll(value, &end, 10);
+                if (end != value && *end == '\0' && parsed >= 0) threshold = parsed;
+            }
+            // The two dispatch protocols cannot be mixed within a collective.
+            // Vote even on ranks above threshold or with no local tokens.
+            decode_requested = num_tokens <= threshold && pair32_weights &&
+                               !is_int8 && !palette_l1 && !grouped;
+            if (capture_vote && !capture_vote.is_none()) {
+                pybind11::gil_scoped_acquire gil;
+                decode_requested = capture_vote(decode_requested).cast<bool>();
+            } else {
+                TORCH_CHECK(num_ranks == 1, "Automatic phased capture requires a SymmBuffer rank vote");
+            }
         }
     }
-    const bool decode_auto_on =
-        !decode_env_set &&
-        static_cast<int64_t>(num_max_tokens_per_rank) <= decode_threshold;
-    const bool decode_requested = decode_env_on || decode_auto_on;
     // BM32 wins clearly at 96/128 and is neutral at 64; keep BM16 at the
     // low-token end where the extra 16 rows only add staging/register pressure.
     // Shape thresholds from the nmz-21 sweep:
@@ -1350,17 +1381,20 @@ static void fp8_mega_moe_launch(
         (num_topk == 8 && hidden == 4096 && intermediate_hidden == 1536) ||
         (num_topk == 6 && hidden == 5120 && intermediate_hidden == 2304) ||
         (num_topk == 3 && hidden == 5120 && intermediate_hidden == 2304);
-    bool use_decode_phased = decode_requested &&
+    const bool use_decode_phased = decode_requested &&
         num_ranks > 0 && num_experts_per_rank > 0 &&
         num_ranks <= kWarpSize && num_experts_per_rank <= kMaxExpertsPerRank &&
         decode_shape_ok && pair32_weights && decode_buffer;
-    if (use_decode_phased && use_ring_buffer) {
-        // The phased pool addressing assumes a full (non-ring) L1 staging area.
-        use_decode_phased = false;
-    }
     TORCH_CHECK(!clamp_after_silu || (use_decode_phased && !is_int8 &&
                 num_topk == 8 && hidden == 4096 && intermediate_hidden == 1536),
                 "clamp_after_silu requires W8A8 FP8 pair32 decode with (topk, hidden, ih) = (8, 4096, 1536)");
+    if (decode_buffer) {
+        const auto required = get_local_buffer_total_bytes(
+            num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
+            hidden, intermediate_hidden, num_sms, false, true);
+        TORCH_CHECK(local_buffer.nbytes() >= required,
+                    "Insufficient local buffer capacity for shared MegaMoE execution");
+    }
     if (use_decode_phased) {
         if (packet_dispatch) {
             const auto required = get_total_ipc_buffer_bytes(num_ranks, num_experts, num_max_tokens_per_rank,
@@ -1396,7 +1430,7 @@ static void fp8_mega_moe_launch(
                " pair32=" + (pair32_weights ? "on" : "off") +
                " int8=" + (is_int8 ? "on" : "off") + "]";
     };
-    if (use_decode_phased &&
+    if (use_decode_phased && !auto_decode &&
         static_cast<int64_t>(num_max_tokens_per_rank) > decode_max_cap) {
         static bool cap_warned = false;
         if (!cap_warned) {
@@ -1798,7 +1832,8 @@ static void fp8_mega_moe_launch(
                 "lb=%d mathw=%d smem=%zu l1_same_lane=%d fixed_scale=%d row_scale=%d "
                 "fp8_return=%d specialized_fast_math=%d row_int8_opt=%d packed_return=%s "
                 "decode_weight_bits=%d decode_interleaved=%d decode_g1_bn=%d decode_g2_bn=%d "
-                "decode_grid=%d decode_fixed32=%d decode_grouped=%d decode_bm64_push=%d pair32=%d ring=%d striped=%d\n",
+                "decode_grid=%d decode_fixed32=%d decode_grouped=%d decode_bm64_push=%d pair32=%d ring=%d striped=%d "
+                "decode_auto=%d capture=%d\n",
                 rank_idx, num_ranks, static_cast<long long>(num_tokens),
                 static_cast<long long>(num_max_tokens_per_rank),
                 static_cast<long long>(tokens_all_ranks),
@@ -1828,7 +1863,8 @@ static void fp8_mega_moe_launch(
                 use_decode_phased ? decode_grid : 0, static_cast<int>(use_decode_phased && direct_decode),
                 static_cast<int>(grouped),
                 static_cast<int>(use_decode_phased && large_decode_grid && packet_dispatch),
-                static_cast<int>(pair32_weights), static_cast<int>(use_ring_buffer), static_cast<int>(striped));
+                static_cast<int>(pair32_weights), static_cast<int>(use_ring_buffer), static_cast<int>(striped),
+                static_cast<int>(auto_decode), auto_decode && decode_buffer ? static_cast<int>(capturing) : -1);
 
         // ---- Send-side routing stats (env DG_MEGA_CFG_RECV_STATS=1) ---------
         // One line per launch: how many routed rows this rank SENDS to every
@@ -2649,6 +2685,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #endif
 
     m.def("get_token_alignment_for_mega_moe", &get_token_alignment_for_mega_moe);
+    m.def("_clean_unified_buffer", &clean_unified_buffer);
     m.def("get_symm_buffer_size_for_mega_moe", &get_symm_buffer_size_for_mega_moe,
           pybind11::arg("num_ranks"), pybind11::arg("num_experts"),
           pybind11::arg("num_max_tokens_per_rank"), pybind11::arg("num_topk"),
@@ -2711,6 +2748,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           pybind11::arg("tokens_all_ranks") = -1,
           pybind11::arg("decode_buffer") = false,
           pybind11::arg("clamp_after_silu") = false,
+          pybind11::arg("capture_vote") = pybind11::none(),
           pybind11::call_guard<pybind11::gil_scoped_release>());
 #endif
 

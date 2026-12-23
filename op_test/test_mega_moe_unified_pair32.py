@@ -11,7 +11,7 @@ For example, with a V4.1 EP8 wheel installed, run from outside the source tree
 Use --unified-only for large prefill cases. DG_HOT_MULT=2 skews the routes.
 The unified oracle uses the original W6 layout. Phased decode has its own
 arithmetic, so its oracle uses ordinary pair32. With a capacity up to 256
-the test also alternates graphs on two live buffers using automatic dispatch.
+the test also alternates graphs recorded with explicit backend overrides.
 With --no-fast-math, a different rounded value must be reproduced at the
 same coordinate by replaying the W6 kernel alone on the same inputs.
 """
@@ -158,20 +158,19 @@ def _worker(rank, topk, counts, capacity, experts, unified_only, fast_math):
         return mega.get_symm_buffer_for_mega_moe(
             dist.group.WORLD, experts * len(counts), cap, topk, hidden, intermediate)
 
-    # The loader packs once. Creating a second buffer changes the global
-    # capacity hint and must not change the first buffer's launch policy.
+    # Each captured graph retains its backend across environment changes.
     buffers = {}
     captures = []
     if not unified_only and capacity <= 256:
-        os.environ.pop("MEGAMOE_W8A8_DECODE_OPT_ENABLE", None)
-        os.environ["MEGAMOE_W8A8_DECODE_OPT_THRESHOLD"] = "256"
+        os.environ["MEGAMOE_W8A8_DECODE_OPT_ENABLE"] = "1"
         buffers[True] = allocate(capacity)
+        os.environ["MEGAMOE_W8A8_DECODE_OPT_ENABLE"] = "0"
         buffers[False] = allocate(4096)
     for decode in ([False] if unified_only else [False, True]):
+        os.environ["MEGAMOE_W8A8_DECODE_OPT_ENABLE"] = str(int(decode))
         if buffers:
             buf = buffers[decode]
         else:
-            os.environ["MEGAMOE_W8A8_DECODE_OPT_ENABLE"] = str(int(decode))
             buf = allocate(capacity)
         assert buf.decode == decode
         layouts = [plain] if decode else [w6, plain]
