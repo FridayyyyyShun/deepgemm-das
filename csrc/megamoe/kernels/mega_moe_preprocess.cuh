@@ -347,7 +347,8 @@ static inline void launch_mega_moe_preprocess(
                 "preprocess stages topk on the first topk threads; topk=", topk);
     auto stream = at::cuda::getCurrentCUDAStream().stream();
     const dim3 grid(std::max(1, rows));
-    const char* interleave = std::getenv("MEGAMOE_W8A8_DECODE_INTERLEAVE");
+    const char* interleave = std::getenv("MEGAMOE_W8A8_WEIGHT_INTERLEAVE");
+    if (!interleave) interleave = std::getenv("MEGAMOE_W8A8_DECODE_INTERLEAVE");
     const bool small_decode = hidden == 5120 && ((topk == 6 && rows <= 256) || (topk == 3 && rows <= 32)) &&
         interleave && interleave[0] == '1' && interleave[1] == '\0';
 

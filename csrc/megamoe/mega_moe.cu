@@ -62,8 +62,9 @@
 
 namespace deep_gemm::mega::hcu {
 
-#if !defined(DG_MEGA_SKIP_DECODE)
 using PaletteFP8Vector = uint32_t __attribute__((ext_vector_type(4)));
+
+#if !defined(DG_MEGA_SKIP_DECODE)
 
 __global__ void try_encode_decode_palette(const PaletteFP8Vector* input, uint32_t* output,
                                           int64_t packets, int* unsupported) {
@@ -119,6 +120,8 @@ static torch::Tensor pack_decode_palette(const torch::Tensor& weight) {
     return invalid.item<int>() == 0 ? packed : weight;
 }
 
+#endif
+
 // Store the six-bit selectors of words 0..2 directly. Distribute word 3
 // over their three spare two-bit fields, independently for each byte.
 __device__ inline PaletteFP8Vector encode_interleaved_fp8(PaletteFP8Vector raw, bool& invalid) {
@@ -138,6 +141,66 @@ __device__ inline PaletteFP8Vector encode_interleaved_fp8(PaletteFP8Vector raw, 
     for (int i = 0; i < 3; ++i)
         code[i] |= (code[3] << (6 - i * 2)) & 0xc0c0c0c0u;
     return code;
+}
+
+// Both V4.1 layouts contain the same K16 vectors. Read the row-major
+// weights once and place each vector directly at its final address.
+template <int N, bool Interleaved>
+__global__ void pack_v41_pair32_kernel(const PaletteFP8Vector* __restrict__ input,
+                                       PaletteFP8Vector* __restrict__ output, int experts) {
+    using Layout = decode_pair32::InterleavedLayout<N, false>;
+    constexpr int panels = Layout::panels;
+    constexpr int stages = Layout::stages;
+    const int packets = experts * stages * panels * 64;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < packets; i += blockDim.x * gridDim.x) {
+        const int lane = i % 64;
+        const int panel = i / 64 % panels;
+        const int stage = i / (64 * panels) % stages;
+        const int expert = i / (64 * panels * stages);
+        const int dst = Interleaved
+            ? Layout::first(experts, expert, stage, panel) + Layout::lane_offset(lane)
+            : ((expert * stages + stage) * 2 * panels + panel) * 128 + lane;
+        // One wave covers even and odd channels for two consecutive K64 tiles.
+        const int c = panel * 32 + (lane % 4) * 8 + (lane % 16 / 4) * 2;
+        PaletteFP8Vector raw[4];
+        #pragma unroll
+        for (int f = 0; f < 4; ++f) {
+            const int k = (stage * 2 + f / 2) * 4 + lane / 16;
+            const int index = (expert * N + c + f % 2) * (stages * 8) + k;
+            raw[f] = input[index];
+        }
+        #pragma unroll
+        for (int f = 0; f < 4; ++f) {
+            const int offset = Interleaved ? Layout::offset(f, experts) : (f / 2) * panels * 128 + (f % 2) * 64;
+            output[dst + offset] = raw[f];
+        }
+    }
+}
+
+static torch::Tensor pack_v41_pair32(const torch::Tensor& weight, bool interleaved) {
+    TORCH_CHECK(weight.is_cuda() && weight.scalar_type() == torch::kFloat8_e4m3fn &&
+                weight.is_contiguous() && weight.dim() == 3 &&
+                weight.size(0) > 0 && weight.size(0) <= kMaxExpertsPerRank &&
+                ((weight.size(1) == 4608 && weight.size(2) == 5120) ||
+                 (weight.size(1) == 5120 && weight.size(2) == 2304)) &&
+                reinterpret_cast<uintptr_t>(weight.data_ptr()) % 16 == 0,
+                "V4.1 pair32 packing requires aligned FP8 [E,N,K] weights");
+    const c10::cuda::CUDAGuard guard(weight.device());
+    auto packed = torch::empty({weight.size(0), weight.size(2) / 64, weight.size(1) / 32,
+                                interleaved ? 4 : 2, interleaved ? 2 : 4, 16, 16}, weight.options());
+    auto launch = [&](auto n) {
+        constexpr int N = decltype(n)::value;
+        auto kernel = interleaved ? pack_v41_pair32_kernel<N, true> : pack_v41_pair32_kernel<N, false>;
+        hipLaunchKernelGGL(kernel, dim3(512), dim3(256), 0, at::cuda::getCurrentCUDAStream().stream(),
+                           reinterpret_cast<const PaletteFP8Vector*>(weight.data_ptr()),
+                           reinterpret_cast<PaletteFP8Vector*>(packed.data_ptr()),
+                           static_cast<int>(weight.size(0)));
+    };
+    if (weight.size(1) == 4608) launch(std::integral_constant<int, 4608>{});
+    else launch(std::integral_constant<int, 5120>{});
+    const auto status = hipGetLastError();
+    TORCH_CHECK(status == hipSuccess, "V4.1 pair32 packing failed: ", hipGetErrorString(status));
+    return packed;
 }
 
 template <int N, bool Compact>
@@ -218,6 +281,7 @@ static torch::Tensor pack_interleaved_decode(const torch::Tensor& weight, bool c
     return compact && invalid.item<int>() != 0 ? weight : packed;
 }
 
+#if !defined(DG_MEGA_SKIP_DECODE)
 // Encode signed local indices without changing any FP8 byte. A rejected
 // group invalidates the entire candidate tensor. Check the legacy 6-bit
 // contract independently so 8-bit callers never depend on that palette.
@@ -805,19 +869,27 @@ get_symm_buffer_size_for_mega_moe(
 // ============================================================================
 // Fused MegaMoE launch -- single unified flow for all token counts.
 //
-// One launcher serves both GEMM families; mode selection is capacity-based
-// (num_max_tokens_per_rank) so every rank picks the same path under
-// imbalanced loads:
-//   max_tokens <  DG_MEGA_HT_THRESHOLD (default 192) -> LL config
-//                                                    (BM16/32/48, BN256,
-//                                                    gemm_channelwise family)
-//   max_tokens >= threshold                          -> HT config
-//                                                    (BM64/128, BN256/512,
-//                                                    gemm_ht_tile family)
-// Both consume the same Marlin w6 weight layout [E, K/64, N/16, 4, 16, 16]
-// (a flat 3D view of the same storage is also accepted).
+// Each receiver can choose its own LL or HT tile. Both families use
+// the same FP8 pair32 and interleaved layouts as phased decode. The
+// legacy W6 layout remains available for previously packed callers.
 // ============================================================================
 #if !defined(DG_MEGA_SKIP_LL) || !defined(DG_MEGA_SKIP_HT)
+// Bind the B reader at launch. Do not replicate kernels for shapes with no
+// pair32 producer or branch on the weight layout in the GEMM pipeline.
+template <bool IsInt8, int Hidden, int Intermediate, class Select>
+static void launch_unified_kernel(UnifiedPack pack, Select select) {
+    if constexpr (!IsInt8 && ((Hidden == 5120 && Intermediate == 2304) ||
+                              (Hidden == 4096 && Intermediate == 1536))) {
+        if constexpr (Hidden == 5120) {
+            if (pack == UnifiedPack::Interleaved)
+                return select(std::integral_constant<UnifiedPack, UnifiedPack::Interleaved>{});
+        }
+        if (pack == UnifiedPack::Pair32)
+            return select(std::integral_constant<UnifiedPack, UnifiedPack::Pair32>{});
+    }
+    return select(std::integral_constant<UnifiedPack, UnifiedPack::W6>{});
+}
+
 #if !defined(DG_MEGA_SKIP_DECODE)
 // Select the activation on the host so the fused G1 loop stays branch-free.
 // Both token-count paths and both FP8 layouts must use the same clamp order.
@@ -890,22 +962,22 @@ static void fp8_mega_moe_launch(
                 "num_ranks must be positive and divide num_experts: num_experts=",
                 num_experts, " num_ranks=", num_ranks,
                 " num_tokens=", num_tokens, " hidden=", hidden);
-    TORCH_CHECK(hidden % 8 == 0,
-                "hidden must be divisible by 8 (vectorized bf16 access): hidden=",
+    TORCH_CHECK(hidden > 0 && hidden % 8 == 0,
+                "hidden must be positive and divisible by 8 (vectorized bf16 access): hidden=",
                 hidden, " num_tokens=", num_tokens);
     const int num_experts_per_rank = num_experts / num_ranks;
 
-    // Weights are Marlin w6 permuted [E, K/64, N/16, 4, 16, 16]; a flat 3D
-    // view [E, N, K] of the same storage is also accepted (the packer is
-    // in-place). The kernel uses flat data pointers, so only the derived
-    // (N, K) extents per expert matter.
+    // Read the layout tag before deriving N and K. An untagged flat 3D
+    // view is accepted only for legacy W6 storage.
     const auto l1_sizes = l1_weights.sizes();
     const auto l2_sizes = l2_weights.sizes();
     const int l1_dim = static_cast<int>(l1_sizes.size());
     const int l2_dim = static_cast<int>(l2_sizes.size());
+    TORCH_CHECK(l1_weights.numel() > 0 && l2_weights.numel() > 0,
+                "MegaMoE requires nonempty L1 and L2 weights");
 
     int64_t ep_r1, ih2, hid1, ep_r2, hid2, ih;
-    // Decode pair32 is 7D on both weights. Same-lane gate/up tags only
+    // Pair32 is 7D on both weights. Same-lane gate/up tags only
     // the L1 w6 weight with a trailing singleton dimension.
     const bool adjacent_gate_up = l1_dim == 7 && l1_sizes[6] == 1;
     const bool pair32_weights = l1_dim == 7 && !adjacent_gate_up;
@@ -920,7 +992,7 @@ static void fp8_mega_moe_launch(
     TORCH_CHECK(palette_l1 == palette_l2 && (!palette_l1 || !is_int8),
                 "Compact pair32 requires matching FP8 decode weights");
     TORCH_CHECK(pair32_weights == (l2_dim == 7),
-                "MegaMoE L1 and L2 must both use pair32 for phased decode");
+                "MegaMoE L1 and L2 must agree on pair32 packing");
     TORCH_CHECK(!adjacent_gate_up || (!is_int8 && l2_dim == 6),
                 "Same-lane gate/up requires FP8 L1 and w6 L2 weights");
     if (l1_dim == 3) {
@@ -985,34 +1057,35 @@ static void fp8_mega_moe_launch(
                     "Same-lane L1 weights require contiguous [E, K/64, N/16, 4, 16, 16, 1]");
     }
 
-    // 7D pair32 layout: [E, K/64, N/32, 2, 4, 16, 16].  Shape alone cannot
-    // tell a pair32 tensor from a w6 one (same numel), so the leading dims are
-    // validated here; a wrong layout would silently produce garbage otherwise.
+    // Validate both matrices. Raw W6, pair32 and interleaved pair32 all
+    // have the same byte count but use different channel coordinates.
     if (pair32_weights) {
         TORCH_CHECK(!interleaved || intermediate_hidden == 2304,
                     "Interleaved pair32 requires V4.1 intermediate size 2304");
         const int layout = grouped ? l1_sizes[3] : (interleaved ? 4 : 2);
         const int stripe = striped ? 2 : 1;
-        auto check_pair32 = [palette_l1, interleaved, grouped, layout, stripe](const torch::Tensor& w, const char* tag,
-                               int64_t experts, int64_t n, int64_t k) {
+        auto check_pair32 = [&](const torch::Tensor& w, const torch::Tensor& scale, const char* tag,
+                                int64_t n, int64_t k) {
+            const int64_t experts = num_experts_per_rank;
             const auto s = w.sizes();
             const int64_t bytes_per_packet = palette_l1 ? 12 : 16;
             TORCH_CHECK(s[0] == experts && s[1] == k / 64 && s[2] == n / 32 &&
                         (grouped ? (s[3] == 1 || s[3] == 8) && !(s[3] == 1 && palette_l1)
                                  : s[3] == (interleaved ? 4 : 2)) && s[3] * s[4] == 8 * stripe &&
                         s[5] == 16 / stripe && s[6] == bytes_per_packet &&
-                        (!(palette_l1 || interleaved) || w.is_contiguous()) &&
-                        (!interleaved || reinterpret_cast<uintptr_t>(w.data_ptr()) % 16 == 0),
+                        w.is_contiguous() && reinterpret_cast<uintptr_t>(w.data_ptr()) % 16 == 0,
                         tag, " weights must use aligned ", interleaved ? "interleaved " : "",
                         "pair32 layout [", experts, ",", k / 64, ",", n / 32,
                         ",", layout, ",", 8 * stripe / layout, ",", 16 / stripe, ",", bytes_per_packet, "], got [",
                         s[0], ",", s[1], ",", s[2], ",", s[3], ",", s[4], ",",
                         s[5], ",", s[6], "]");
+            TORCH_CHECK(w.device() == y.device() && scale.device() == y.device() &&
+                        scale.scalar_type() == torch::kFloat && scale.is_contiguous() &&
+                        scale.numel() == experts * n,
+                        tag, " pair32 requires one contiguous FP32 scale per output channel on the output device");
         };
-        check_pair32(l1_weights, "l1", num_experts_per_rank,
-                     2 * intermediate_hidden, hidden);
-        check_pair32(l2_weights, "l2", num_experts_per_rank,
-                     hidden, intermediate_hidden);
+        check_pair32(l1_weights, l1_weights_sf, "l1", 2 * intermediate_hidden, hidden);
+        check_pair32(l2_weights, l2_weights_sf, "l2", hidden, intermediate_hidden);
     }
 
     // Signal ptrs are already stored in the sym_buffer IPC header by
@@ -1055,7 +1128,8 @@ static void fp8_mega_moe_launch(
     if (combine_int8_env && std::atoi(combine_int8_env) == 0) {
         TORCH_WARN_ONCE("MEGAMOE_W8A8_COMBINE_INT8_RETURN=0 is ignored; FP8 combine returns are not compiled.");
     }
-    const bool packed_return_supported = !is_int8 && adjacent_gate_up &&
+    const bool same_lane = adjacent_gate_up || (!is_int8 && pair32_weights);
+    const bool packed_return_supported = !is_int8 && same_lane &&
         DG_MEGAMOE_DBUG == 0 &&
         supports_ht_packed_return(hidden, intermediate_hidden);
     const auto combine_return = packed_return_supported ? HTCombineReturn::Int8 : HTCombineReturn::Bf16;
@@ -1083,15 +1157,23 @@ static void fp8_mega_moe_launch(
                                             : num_max_tokens_per_rank) *
                   num_ranks * num_topk / num_experts;
 
+    // Use the workspace's fixed-SM activation bound for both family and
+    // dispatch selection. A smaller pool already fits without a ring.
+    const uint32_t num_max_pool_tokens = get_num_max_pool_tokens(
+        num_ranks, static_cast<uint32_t>(num_max_tokens_per_rank), num_topk,
+        num_experts_per_rank);
+    const bool use_ring_buffer =
+        l1_ring_enabled_for_shape(hidden, intermediate_hidden,
+                                  num_max_tokens_per_rank) &&
+        num_max_pool_tokens > get_l1_ring_activation_pool_tokens();
+    int num_sms = mega_moe_check_arch_and_get_sms();
+
     // ---- Unified mode + GEMM config selection ----------------------------
-    // One axis drives the whole launch: expected_tokens_per_expert selects
-    // both the GEMM family and the block-M tile inside it:
-    //   expected <= 12      -> LL BM16 | <= 24 -> LL BM32
-    //   expected <= 56      -> HT BM64 | >  56 -> HT BM128
+    // Expected tokens per expert select the GEMM family and its M tile.
     // DG_MEGA_HT_EXPECTED overrides the family threshold in expected units;
     // legacy DG_MEGA_HT_THRESHOLD (per-rank capacity tokens) is converted via
     // the tokens->expected ratio so its meaning is preserved for the default
-    // (num_max) source. Default 13: crossover measured on the default shape
+    // (num_max) source. The generic crossover of 13 was measured on
     // (7168/3072/topk6) -- LL wins expected<=12 (fused 1.91-2.03ms vs HT
     // 2.08-2.09ms), HT wins expected>=14 (fused 2.12 vs LL 2.25-2.31ms).
     // Ranks need not agree on the family: it is receiver-local (pool layout
@@ -1099,11 +1181,22 @@ static void fp8_mega_moe_launch(
     // dispatch-SM count, so heterogeneous per-rank configs are legal.
 #if !defined(DG_MEGA_SKIP_LL) && !defined(DG_MEGA_SKIP_HT)
     const float tok2exp = static_cast<float>(num_ranks) * num_topk / num_experts;
+    // On V4.1 EPLB the 12-wave BM64 path wins even at small batches.
+    // Use its native row quantization for all three FP8 weight layouts.
+    // Keep explicit LL tile and family overrides available for tuning.
+    float default_ht_expected = 13.0f;
+    if (num_sms == 64 && num_ranks == 8 && !use_ring_buffer && packed_return_supported &&
+        fast_math && hidden == 5120 && intermediate_hidden == 2304 && !std::getenv("DG_MEGA_BLOCK_M")) {
+        if (num_topk == 6 && num_experts_per_rank == 52)
+            default_ht_expected = tok2exp;
+        else if (num_topk == 3 && num_experts_per_rank == 20)
+            default_ht_expected = 8.0f * tok2exp;
+    }
     const float ht_expected_threshold = std::getenv("DG_MEGA_HT_EXPECTED")
         ? std::atof(std::getenv("DG_MEGA_HT_EXPECTED"))
         : (std::getenv("DG_MEGA_HT_THRESHOLD")
               ? std::atof(std::getenv("DG_MEGA_HT_THRESHOLD")) * tok2exp
-              : 13.0f);
+              : default_ht_expected);
     // A rank with zero local tokens still receives tokens routed to its
     // local experts; the tiny-BM LL path starves that receive work and the
     // mixed LL+HT call regressed to 0.5-0.96x in the decode-16k vectors.
@@ -1120,9 +1213,7 @@ static void fp8_mega_moe_launch(
         (tokens_all_ranks >= 0)
             ? expected_tokens_per_expert
             : static_cast<float>(num_max_tokens_per_rank) * tok2exp;
-    // Not const: an active decode backend below forces this off (its pair32
-    // weight pack cannot feed the HT kernels, and the env switch must stay the
-    // single source of truth).
+    // Phased decode, when selected below, overrides the LL/HT heuristic.
     bool use_ht = (expected_tokens_per_expert >= ht_expected_threshold) ||
                   (ht_on_empty && num_tokens == 0 &&
                    empty_recv_expected >= ht_expected_threshold);
@@ -1137,7 +1228,6 @@ static void fp8_mega_moe_launch(
     const bool cu72_enabled = use_ht
         ? (!std::getenv("DG_MEGA_HT_72CU") || std::atoi(std::getenv("DG_MEGA_HT_72CU")) != 0)
         : (!std::getenv("DG_MEGA_LL_72CU") || std::atoi(std::getenv("DG_MEGA_LL_72CU")) != 0);
-    int num_sms = mega_moe_check_arch_and_get_sms();
     if (!cu72_enabled) num_sms = 64;
     if (num_sms != 64 && num_sms != 72) {
         TORCH_CHECK(false, "Unsupported CU count: ", num_sms,
@@ -1147,29 +1237,9 @@ static void fp8_mega_moe_launch(
     }
     uint64_t* prof_ptr = mega_moe_prof_ptr(num_sms, y.options());
 
-    // Ring mode: the pull -> L1 staging buffers are capped at the live
-    // pool-block bound and reused as a ring; below that bound the full staging
-    // area is smaller than the cap anyway, so the zero-overhead non-ring path
-    // is kept.  This predicate must stay identical to
-    // HCUMegaMoeWorkspace::has_l1_ring (fixed-SM activation bound), because
-    // the kernel side derives its ring geometry from
-    // workspace.num_l1_pool_tokens.  Computed early: the dispatch-SM heuristic
-    // below prefers more pull warps when the ring protocol is active.
-    const uint32_t num_max_pool_tokens = get_num_max_pool_tokens(
-        num_ranks, static_cast<uint32_t>(num_max_tokens_per_rank), num_topk,
-        num_experts_per_rank);
-    // Same policy as the host-side workspace ctor (shape gate + env
-    // overrides) so allocation and launch stay consistent.
-    const bool use_ring_buffer =
-        l1_ring_enabled_for_shape(hidden, intermediate_hidden,
-                                  num_max_tokens_per_rank) &&
-        num_max_pool_tokens > get_l1_ring_activation_pool_tokens();
-
     // ---- Decode (phased) backend selection -------------------------------
-    // Structure-level alternative to the unified LL path for very small token
-    // counts: 3 CTAs/CU, whole-grid phase barriers, source-driven dispatch and
-    // the 7D pair32 weight gather.  It is a PREFERENCE, not a replacement:
-    // any mismatch falls back to the unified path.
+    // The phased backend needs its own workspace tail. Uncompressed FP8
+    // pair32 also works with a unified-only buffer, including in ring mode.
     //
     // Initial ON/OFF state:
     //   MEGAMOE_W8A8_DECODE_OPT_ENABLE=1  force ON
@@ -1268,10 +1338,7 @@ static void fp8_mega_moe_launch(
     const size_t smem_bytes_decode = direct_decode && grouped ? decode_pair32::kGroupedScratchBytes :
         large_decode_grid ? decode_pair32::kPacketScratchBytes :
         static_cast<size_t>(decode_bm) * (decode_private_a ? 512 : 256) * sizeof(hip_bfloat16);
-    // Advisory capacity bound only: the buffer tail and the pair32 weights are
-    // already sized/packed from the same env/capacity+shape decision, so
-    // switching the backend here on capacity alone would desynchronise them.
-    // Exceeding it prints a warning once per rank instead (see below).
+    // The advisory capacity bound never overrides explicit decode selection.
     const int64_t decode_max_cap = std::getenv("DG_MEGA_DECODE_MAX_CAP")
         ? std::atoll(std::getenv("DG_MEGA_DECODE_MAX_CAP")) : 256;
     // Decode-capable shapes.  Keep this list in sync with Python
@@ -1302,10 +1369,7 @@ static void fp8_mega_moe_launch(
             TORCH_CHECK(sym_buffer.nbytes() >= required && num_tokens <= num_max_tokens_per_rank,
                         "Insufficient symmetric buffer capacity for phased decode dispatch");
         }
-        // Decode wins over the HT/LL family heuristic: the pair32 weights were
-        // packed for this kernel and cannot feed the HT path, so the env switch
-        // must stay authoritative at every token count (large capacities only
-        // produce the capacity warning below).
+        // The phased dispatch takes precedence at any explicitly requested capacity.
         use_ht = false;
     }
     auto ring_decode_ctx = [&]() {
@@ -1347,21 +1411,13 @@ static void fp8_mega_moe_launch(
             fflush(stderr);
         }
     }
-    // A pair32 weight tensor cannot feed the unified kernels (different byte
-    // layout, same shape), so refuse instead of producing silent garbage.
-    TORCH_CHECK(!palette_l1 || use_decode_phased, "Compact pair32 requires phased decode");
-    if (pair32_weights && !use_decode_phased) {
-        TORCH_CHECK(false,
-            "pair32 (7D) MegaMoE weights require the decode phased kernel, which "
-            "is not active: MEGAMOE_W8A8_DECODE_OPT_ENABLE=0, capacity is above "
-            "MEGAMOE_W8A8_DECODE_OPT_THRESHOLD in auto mode, the shape/topology "
-            "is not decode-capable, is_int8=1, the L1 ring buffer is enabled, "
-            "or the SymmBuffer was created without the decode tail. "
-            "Set MEGAMOE_W8A8_DECODE_OPT_ENABLE=0 and re-pack the weights ("
-            "transform_weights_for_mega_moe then emits the w6 layout) to use "
-            "the unified path instead.",
-            ring_decode_ctx());
-    }
+    const auto unified_pack = interleaved ? UnifiedPack::Interleaved :
+                              pair32_weights ? UnifiedPack::Pair32 : UnifiedPack::W6;
+    TORCH_CHECK(!pair32_weights || use_decode_phased ||
+                (!is_int8 && decode_shape_ok && !palette_l1 && !grouped),
+                "Unified MegaMoE requires raw FP8 pair32 on a supported shape. "
+                "For shared weights set MEGAMOE_W8A8_DECODE_GROUPED=0 and "
+                "MEGAMOE_W8A8_DECODE_COMPACT_CARRIER=0 before packing.", ring_decode_ctx());
 
     // Dispatch SM count. DG_MEGA_NDISP_SMS env override wins; otherwise a
     // family-specific heuristic from the 8-card sweeps. Per-rank values need
@@ -1724,7 +1780,7 @@ static void fp8_mega_moe_launch(
         : (std::getenv("DG_MEGA_CFG_VERBOSE") ? stderr : nullptr);
     if (cfg_out) {
         if (use_decode_phased && large_decode_grid) cfg_bm = decode_pair32::kPacketRows;
-        const bool wide = small_raw && raw_grid.waves == 8;
+        const bool wide = use_decode_phased && small_raw && raw_grid.waves == 8;
         if (wide) {
             cfg_bn = 256;
             cfg_math = 8;
@@ -1742,7 +1798,7 @@ static void fp8_mega_moe_launch(
                 "lb=%d mathw=%d smem=%zu l1_same_lane=%d fixed_scale=%d row_scale=%d "
                 "fp8_return=%d specialized_fast_math=%d row_int8_opt=%d packed_return=%s "
                 "decode_weight_bits=%d decode_interleaved=%d decode_g1_bn=%d decode_g2_bn=%d "
-                "decode_grid=%d decode_fixed32=%d decode_grouped=%d decode_bm64_push=%d\n",
+                "decode_grid=%d decode_fixed32=%d decode_grouped=%d decode_bm64_push=%d pair32=%d ring=%d striped=%d\n",
                 rank_idx, num_ranks, static_cast<long long>(num_tokens),
                 static_cast<long long>(num_max_tokens_per_rank),
                 static_cast<long long>(tokens_all_ranks),
@@ -1762,16 +1818,17 @@ static void fp8_mega_moe_launch(
                 : (use_ht && !is_int8 && l1w12_ok) ? "w12p"
                 : "",
                 cfg_bn, n_disp_sms, num_sms,
-                cfg_lb, cfg_math, cfg_smem, static_cast<int>(adjacent_gate_up), 0,
+                cfg_lb, cfg_math, cfg_smem, static_cast<int>(same_lane && !use_decode_phased), 0,
                 static_cast<int>(ht_full_row), 0,
                 static_cast<int>(ht_full_row && fast_math),
                 static_cast<int>(ht_full_row && cfg_bn == 768),
                 combine_return == HTCombineReturn::Int8 ? "int8" : "off",
                 use_decode_phased ? (palette_l1 ? 6 : 8) : 0, static_cast<int>(interleaved),
                 use_decode_phased ? g1_bn : 0, use_decode_phased ? cfg_bn : 0,
-                use_decode_phased ? decode_grid : 0, static_cast<int>(direct_decode),
+                use_decode_phased ? decode_grid : 0, static_cast<int>(use_decode_phased && direct_decode),
                 static_cast<int>(grouped),
-                static_cast<int>(use_decode_phased && large_decode_grid && packet_dispatch));
+                static_cast<int>(use_decode_phased && large_decode_grid && packet_dispatch),
+                static_cast<int>(pair32_weights), static_cast<int>(use_ring_buffer), static_cast<int>(striped));
 
         // ---- Send-side routing stats (env DG_MEGA_CFG_RECV_STATS=1) ---------
         // One line per launch: how many routed rows this rank SENDS to every
@@ -1831,10 +1888,15 @@ static void fp8_mega_moe_launch(
     // ---- Launch macros (both families; only the selected family is taken) -
 #if !defined(DG_MEGA_SKIP_HT)
     #define LAUNCH_HT_UNIFIED_LAYOUT(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, BM, NTW, NTH, NMATH, BN, IS_INT8, EPR, NR, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES, ADJACENT, STATIC_FAST_MATH) \
-        mega_moe_fp8_kernel_unified<TOPK, HIDDEN, IH, BM, 64, NUM_SMS, NDISP_SMS, \
-            NTW, NMATH, 2, 2, BN, IS_INT8, EPR, NR, DG_MEGA_KRING, L1_BN, L2W, \
-            GROUP, TAIL_ALL, WIDE_TILES, ADJACENT, STATIC_FAST_MATH> \
-                <<<NUM_SMS, NTH, smem_bytes_ht, stream>>>(DG_MEGA_LAUNCH_ARGS, prof_ptr, combine_return)
+        do { \
+            launch_unified_kernel<IS_INT8, HIDDEN, IH>(unified_pack, [&](auto pack) { \
+                auto kernel = mega_moe_fp8_kernel_unified<TOPK, HIDDEN, IH, BM, 64, NUM_SMS, NDISP_SMS, \
+                    NTW, NMATH, 2, 2, BN, IS_INT8, EPR, NR, DG_MEGA_KRING, L1_BN, L2W, \
+                    GROUP, TAIL_ALL, WIDE_TILES, ADJACENT, STATIC_FAST_MATH, decltype(pack)::value>; \
+                hipLaunchKernelGGL(kernel, dim3(NUM_SMS), dim3(NTH), smem_bytes_ht, stream, \
+                                   DG_MEGA_LAUNCH_ARGS, prof_ptr, combine_return); \
+            }); \
+        } while (0)
 
     #define LAUNCH_HT_UNIFIED(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, BM, NTW, NTH, NMATH, BN, IS_INT8, EPR, NR, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES) \
         do { \
@@ -1849,6 +1911,13 @@ static void fp8_mega_moe_launch(
                             LAUNCH_HT_UNIFIED_LAYOUT(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, BM, NTW, NTH, NMATH, BN, \
                                 IS_INT8, 0, 8, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES, kSameLane, true); \
                             break; \
+                        } \
+                        if constexpr ((TOPK) == 6 && !DG_MEGA_KRING) { \
+                            if (num_ranks == 4 && num_experts_per_rank == 52) { \
+                                LAUNCH_HT_UNIFIED_LAYOUT(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, BM, NTW, NTH, NMATH, BN, \
+                                    IS_INT8, 52, 4, L1_BN, L2W, GROUP, TAIL_ALL, WIDE_TILES, kSameLane, true); \
+                                break; \
+                            } \
                         } \
                     } \
                     LAUNCH_HT_UNIFIED_LAYOUT(NUM_SMS, TOPK, HIDDEN, IH, NDISP_SMS, BM, NTW, NTH, NMATH, BN, \
@@ -2058,7 +2127,15 @@ static void fp8_mega_moe_launch(
             LAUNCH_SPLIT_16W_K(NUM_SMS, TOPK, HIDDEN, IH, BLOCK_M, NDISP_SMS, NMATH, L1PS, L2PS, false, EPR, NR))
 
     #define LAUNCH_SPLIT_12W_K(NUM_SMS, TOPK, HIDDEN, IH, BLOCK_M, NDISP_SMS, NMATH, L1PS, L2PS, IS_INT8, EPR, NR, ADJACENT) \
-        mega_moe_fp8_kernel_unified<TOPK, HIDDEN, IH, BLOCK_M, 64, NUM_SMS, NDISP_SMS, 12, NMATH, L1PS, L2PS, 256, IS_INT8, EPR, NR, DG_MEGA_KRING, 0, 0, 0, false, 0, ADJACENT><<<NUM_SMS, 768, smem_bytes_ll, stream>>>(DG_MEGA_LAUNCH_ARGS, prof_ptr, combine_return)
+        do { \
+            launch_unified_kernel<IS_INT8, HIDDEN, IH>(unified_pack, [&](auto pack) { \
+                auto kernel = mega_moe_fp8_kernel_unified<TOPK, HIDDEN, IH, BLOCK_M, 64, NUM_SMS, NDISP_SMS, \
+                    12, NMATH, L1PS, L2PS, 256, IS_INT8, EPR, NR, DG_MEGA_KRING, \
+                    0, 0, 0, false, 0, ADJACENT, false, decltype(pack)::value>; \
+                hipLaunchKernelGGL(kernel, dim3(NUM_SMS), dim3(768), smem_bytes_ll, stream, \
+                                   DG_MEGA_LAUNCH_ARGS, prof_ptr, combine_return); \
+            }); \
+        } while (0)
     #define LAUNCH_SPLIT_12W(NUM_SMS, TOPK, HIDDEN, IH, BLOCK_M, NDISP_SMS, NMATH, L1PS, L2PS, EPR, NR) \
         do { \
             constexpr bool kSameLane = unified_fp8_l1_uses_same_lane(2 * (IH), HIDDEN); \
@@ -2309,9 +2386,8 @@ static void fp8_mega_moe_launch(
         } while (0)
     // DG_MEGA_DISPATCH_SHAPE plus one extra EPLB-redundant 8-rank expert count
     // for the SAME (topk, h, ih).  Plain <EPR_,8> stays the default; EPLB
-    // deployments get their own <EPR_EPLB_,8>; every other topology (including
-    // any num_ranks != 8) keeps the original generic <0,0> fallback, so the
-    // non-8-rank behaviour is unchanged.
+    // deployments get their own <EPR_EPLB_,8>. Other topologies use
+    // <0,0>, with additional specializations inside LAUNCH_HT_UNIFIED.
     #define DG_MEGA_DISPATCH_SHAPE_EPLB(TOPK_, H_, IH_, EPR_, EPR_EPLB_) \
         do { \
             if (num_experts_per_rank == (EPR_) && num_ranks == 8) { \
@@ -2620,7 +2696,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         return l1_columns > 0 && hidden > 0 &&
             unified_fp8_l1_uses_same_lane(l1_columns, hidden);
     });
-    // The launcher chooses LL/HT per call from the shared W6 layout tag.
+    // This query describes the legacy W6 pack. Pair32 keeps gate/up separate.
     m.def("fp8_mega_moe", &fp8_mega_moe_launch,
           pybind11::arg("y"),
           pybind11::arg("l1_weights"), pybind11::arg("l2_weights"),
@@ -2641,8 +2717,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #if !defined(DG_MEGA_SKIP_DECODE)
     m.def("_pack_decode_palette", &pack_decode_palette);
     m.def("_pack_grouped_decode", &pack_grouped_decode, pybind11::arg("weight"), pybind11::arg("legacy") = false);
-    m.def("_pack_interleaved_decode", &pack_interleaved_decode);
 #endif
+    m.def("_pack_v41_pair32", &pack_v41_pair32);
+    m.def("_pack_interleaved_decode", &pack_interleaved_decode);
     m.def("mega_moe_prof_fetch", &mega_moe_prof_fetch,
           "Fetch the DG_MEGA_PROF per-block phase buffer (int64[num_sms*16])");
     m.def("get_hang_record_ptr", &get_hang_record_ptr,

@@ -2,7 +2,7 @@
 
 Run one shape, capacity and route per process group, for example
 
-    MEGAMOE_W8A8_DECODE_OPT_ENABLE=1 MEGAMOE_W8A8_DECODE_INTERLEAVE=1 \
+    MEGAMOE_W8A8_DECODE_OPT_ENABLE=1 MEGAMOE_W8A8_WEIGHT_INTERLEAVE=1 \
     MEGAMOE_W8A8_DECODE_COMPACT_CARRIER=1 DG_MAX_TOKENS=4096 \
     DG_TOKEN_COUNTS=0,1,16,31,32,33,96,256 DG_HOT_MULT=2 \
     python3 test_mega_moe_decode_interleaved.py 6 --experts-per-rank 67
@@ -304,7 +304,7 @@ if __name__ == "__main__":
     counts = tuple(map(int, os.getenv("DG_TOKEN_COUNTS", "0,1,8,16,24,30,31,32").split(",")))
     capacity = int(os.getenv("DG_MAX_TOKENS", str(max(1, max(counts)))))
     assert len(counts) in (4, 8) and min(counts) >= 0 and capacity >= max(1, max(counts))
-    assert os.getenv("MEGAMOE_W8A8_DECODE_INTERLEAVE") == "1"
+    assert os.getenv("MEGAMOE_W8A8_WEIGHT_INTERLEAVE", os.getenv("MEGAMOE_W8A8_DECODE_INTERLEAVE")) == "1"
     os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
     os.environ.setdefault("MASTER_PORT", "29500")
     mp.spawn(_worker, args=(args.topk, counts, capacity, experts, args.grouped), nprocs=len(counts), join=True)

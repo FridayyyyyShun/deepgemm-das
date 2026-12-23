@@ -63,13 +63,17 @@ struct InterleavedLayout {
         return (StaticExperts ? StaticExperts : experts) * packets % full_width == 0 ? full_width : narrow;
     }
 
-    __device__ static int first(int experts, int expert, int stage, int panel) {
+    __device__ static int panel_index(int expert, int panel) {
         if constexpr (N == 4608) {
             // G1 reads two gate panels and the matching up panels per group.
             constexpr int half = panels / 2;
             panel = (panel % half / 2) * 4 + (panel / half) * 2 + panel % 2;
         }
-        const int col = expert * panels + panel;
+        return expert * panels + panel;
+    }
+
+    __device__ static int first(int experts, int expert, int stage, int panel) {
+        const int col = panel_index(expert, panel);
         const int start = col & -slab;
         const int rest = experts * panels - start;
         // The last partial group spans multiple K stages without padding.
