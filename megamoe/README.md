@@ -1,6 +1,6 @@
 # megamoe
 
-HCU gfx938 上的 MegaMoE（FP8 W8A8）把 dispatch、两次 grouped GEMM、SwiGLU、量化和 combine 融合到一个 kernel。LL 和 HT 使用同一个 split-block 主体。独立的 phased decode 后端面向小批量请求。两类 kernel 可以直接共用普通或交错 pair32 权重（见 §5）。对称内存可在节点内 HIP IPC 和超节点 HIP fabric 之间切换。
+HCU gfx938 上的 MegaMoE（FP8 W8A8）把 dispatch、两次 grouped GEMM、SwiGLU、量化和 combine 融合到一个 kernel。LL 和 HT 使用同一个 split-block 主体。phased decode 面向小批量请求。两类 kernel 可共用同一份 pair32 权重和同一个 `SymmBuffer`。自动模式下，框架按顺序提交 prefill 和 decode 即可，无需跟踪路径或清理工作区（见 §5）。对称内存可在节点内 HIP IPC 和超节点 HIP fabric 之间切换。
 
 fabric 依赖 DTK 26.10+ 才提供的 `<hip/hip_hsa_ext.h>`，构建时用 `__has_include` 探测：头文件存在则 fabric 编入 `_C`，不存在则整段跳过，MegaMoE 退化为仅 HIP IPC。旧 DTK（如 26.04）因此仍可正常出包。
 
@@ -28,17 +28,18 @@ DeepGEMM/
 │       ├── unified_pair32.cuh       # LL / HT 直接读取普通和交错 pair32
 │       ├── activation_device.cuh    # SwiGLU + per-token channel-wise FP8 量化
 │       ├── warp_reduce.cuh          # 64-lane warp 归约原语（DeepEP utils.cuh 等价实现）
-│       └── decode_phased/           # decode 专用小 token 后端（PD 分离 D 端，见 §5）
+│       └── decode_phased/           # 小批量后端，支持录图时自动选路及独立 D 端（见 §5）
 │           ├── decode_tile.cuh      # pair32 tile / GEMM / SwiGLU / epilogue
 │           ├── decode_quant.cuh     # 独立 phase 的整行 FP8 量化
 │           └── decode_kernel.cuh    # 源驱动 dispatch + 相位屏障 + 分阶段融合 kernel
 ├── deepgemm/mega/
-│   ├── __init__.py                   # 对外导出 9 个符号
+│   ├── __init__.py                   # 对外导出 Python API
 │   └── mega_moe.py                   # SymmBuffer、权重变换、fp8_mega_moe
 ├── megamoe/
 │   └── README.md                     # 本文档
 └── op_test/
     ├── test_mega_moe_fp8.py          # 主测试：正确性 + ref/fused 性能对比
+    ├── test_mega_moe_auto_phased.py  # 自动选路、共享 buffer 和混合图回放
     ├── test_mega_moe_int8.py         # INT8 W8A8（需 DG_MEGA_BUILD_INT8=1 编译）
     ├── stress_balanced_8h.sh         # 8h 随机压测（均衡 / 不均衡 + GPU 干扰）
     ├── interfere_spin_rotate.sh      # GPU 干扰程序（压测脚本内部调用）
@@ -167,11 +168,11 @@ PYTHONPATH=. HIP_VISIBLE_DEVICES=0,1,2,3 python3 op_test/test_mega_moe_fp8.py 4 
   | `normal` | 强制 normal / HT ref |
 
   日志 `[REF-FW] DG_REF_MODE=ll -> low_latency` 可确认实际选择。
-- **统一 kernel** 在 C++ launcher 内依据每专家预计 token 数选择 LL 或 HT。通用分界为 13，V4.1 EPLB 有单独的阈值。V4.1 的 HT 在预计行数不超过 32 时选择 BM64，更大时选择 BM128。满足缓冲区、权重和 shape 条件的 phased decode 优先于此分档。
+- **统一 kernel** 在 C++ launcher 内依据每专家预计 token 数选择 LL 或 HT。通用分界为 13，V4.1 EPLB 有单独的阈值。V4.1 的 HT 在预计行数不超过 32 时选择 BM64，更大时选择 BM128。若录图时自动选中 phased 或显式强制使用 phased，则跳过 LL/HT 分档（见 §5.1）。
 
 V4.1 EPLB 的统一 FP8 路径在 64 CU、EP8、非 Ring、fast math、同 lane gate/up 和 INT8 回传条件下提前选择 HT。未显式指定 LL 分块时，topk6 每卡 52 个专家从每卡 1 token 起、topk3 每卡 20 个专家从每卡 8 token 起选 HT。举例来说，topk6 的 64 token 走 HT BM64，4096 token 走 HT BM128。W6、普通 pair32 和交错 pair32 使用相同分档。EP4 和其它拓扑沿用通用分界。空卡仍根据全局总数或缓冲区容量判断可能收到的负载。
 
-`DG_MEGA_HT_EXPECTED` 以每专家预计 token 数覆盖分界，优先于按每卡 token 数设置的 `DG_MEGA_HT_THRESHOLD`。设 `DG_MEGA_HT_EXPECTED=13` 可复现原来的分界。BM64 使用 HT 原生整行量化，和 LL 的中间量化粒度不同。比较权重布局时应保持计算路径相同。交错布局在 LL 内按 K16 划分本地激活，第一层每组 4 行，第二层每组 16 行。phased decode 仍按本地实际 token 数选 BM。如需在大缓冲区上启用 phased decode，见 §5.6。
+`DG_MEGA_HT_EXPECTED` 以每专家预计 token 数覆盖分界，优先于按每卡 token 数设置的 `DG_MEGA_HT_THRESHOLD`。设 `DG_MEGA_HT_EXPECTED=13` 可复现原来的分界。BM64 使用 HT 原生整行量化，和 LL 的中间量化粒度不同。比较权重布局时应保持计算路径相同。交错布局在 LL 内按 K16 划分本地激活，第一层每组 4 行，第二层每组 16 行。phased decode 仍按本地实际 token 数选 BM。大容量缓冲区的共享方式见 §5.2。
 
 **V4.1 4K prefill 的 BM128 优化**
 
@@ -264,6 +265,7 @@ Ring 相关变量仅控制统一专用缓冲区，在所有 rank 分配前统一
 | 脚本 | 用途 |
 |---|---|
 | `test_mega_moe_int8.py` | INT8 W8A8（需 `DG_MEGA_BUILD_INT8=1` 编译） |
+| `test_mega_moe_auto_phased.py` | V4.1 EP8 自动选路、阈值边界和同一张图内的路径切换（见 §5.2.3） |
 | `test_mega_moe_decode_interleaved.py` | V4.1 交错、局部表编码及回退的 graph replay 回归（见 §5.6） |
 | `test_deepgemm_*.py` | GEMM 单算子用例 |
 
@@ -444,7 +446,7 @@ phased decode 面向小批量 decode，采用源驱动 dispatch、全 grid 相�
 | V4.1 topk6 / topk3 | 统一 LL/HT、phased | 统一 LL/HT、phased | 统一 LL/HT |
 | Step5 topk8 | 统一 LL/HT、phased | 不适用 | 统一 LL/HT |
 
-同一服务可以在同一个缓冲区上交替运行 eager 和已捕获的图。选路发生在 DeepGEMM host 侧。它只观察当前 HIP stream 的 capture 状态和本次传入的输出行数，不读取框架的 forward mode。满足条件的 prefill 图也会选择 phased。图重放沿用捕获时的 kernel，修改环境或输入内容不会重新选路。
+在自动模式下，DeepGEMM 根据当前 HIP stream 的录图状态和各 EP rank 的实际输出行数（`y.size(0)`）选路，无需框架传入 forward mode。满足条件的 prefill 图也会选择 phased，eager decode 走统一 LL/HT。图回放沿用录制的 kernel，修改环境或输入内容不会重新选路。
 
 | 启动时的 `MEGAMOE_W8A8_DECODE_OPT_ENABLE` | eager | 录图，所有 rank 均 ≤ 256 | 录图，任一 rank > 256 |
 |---|---|---|---|
@@ -456,7 +458,7 @@ phased decode 面向小批量 decode，采用源驱动 dispatch、全 grid 相�
 
 自动和强制 phased 在支持的 shape 上分配完整非 Ring L1 池及 phased 工作区尾部。容量可大于阈值。`buf.decode` 表示具备 phased 所需空间。仅需统一路径时，在建 buffer 前设为 `0` 可节省这部分显存并保留原有 Ring 策略。
 
-**DeepGEMM 不会自动清理共享工作区。** 使用同一 buffer 时，上层须在实际执行从 phased 切回统一 LL/HT 前调用一次 `buf.clean_unified_buffer()`。首次使用、连续统一、连续 phased 和统一切到 phased 均无需调用。每个 rank 都要按相同的提交顺序处理，包括输入为零的 rank。
+**统一 LL/HT 和 phased 可按任意顺序串行复用同一个 buffer。** 两类 kernel 都会在返回前复位自己使用的队列状态。框架无需跟踪前后路径、注册回调或调用 `buf.clean_unified_buffer()`。所有 EP rank 必须按相同顺序提交，包括输入为零的 rank。
 
 phased decode 使用独立工作区尾部，要求非 Ring。支持下列 shape。
 
@@ -472,14 +474,14 @@ phased decode 使用独立工作区尾部，要求非 Ring。支持下列 shape�
 
 ```bash
 # 所有 rank 在进程启动前使用相同设置。自动模式适合 eager prefill 与图回放 decode。
-unset MEGAMOE_W8A8_DECODE_OPT_ENABLE
+unset MEGAMOE_W8A8_DECODE_OPT_ENABLE MEGAMOE_W8A8_DECODE_OPT_THRESHOLD
+# 如需调整自动模式的每卡行数上限，设置以下变量，默认值为 256
+# export MEGAMOE_W8A8_DECODE_OPT_THRESHOLD=256
 # 强制统一时使用下一行
 # export MEGAMOE_W8A8_DECODE_OPT_ENABLE=0
 # 强制 phased 时使用下一行，跳过 capture 和 token 阈值判断
 # export MEGAMOE_W8A8_DECODE_OPT_ENABLE=1
-export MEGAMOE_W8A8_DECODE_OPT_THRESHOLD=256   # 自动开启阈值
-export DG_MEGA_DECODE_MAX_CAP=256              # 仅告警阈值
-export DG_MEGA_DISABLE_RING=1                   # decode 要求非 ring pool
+export DG_MEGA_DISABLE_RING=1                   # 共享工作区使用非 Ring 池
 
 # 对照实验可用下一行复现 Step5 原始调度
 # export DG_MEGA_DECODE_VARIANT=phased
@@ -497,8 +499,7 @@ export MEGAMOE_W8A8_WEIGHT_INTERLEAVE=1
 export MEGAMOE_W8A8_DECODE_GROUPED=0
 export MEGAMOE_W8A8_DECODE_COMPACT_CARRIER=0
 export DG_MEGA_DISABLE_RING=1
-unset MEGAMOE_W8A8_DECODE_OPT_ENABLE
-export MEGAMOE_W8A8_DECODE_OPT_THRESHOLD=256
+unset MEGAMOE_W8A8_DECODE_OPT_ENABLE MEGAMOE_W8A8_DECODE_OPT_THRESHOLD
 ```
 
 ```python
@@ -510,22 +511,19 @@ l1, l2 = mega.transform_weights_for_mega_moe((w13, w13_sf), (w2, w2_sf))
 buf = mega.get_symm_buffer_for_mega_moe(group, 416, 4096, 6, 5120, 2304)
 
 def run(x, ids, scores, y):
-    mega.mega_moe_preprocess(x, ids, scores, buf, x.size(0))
+    if x.size(0):
+        mega.mega_moe_preprocess(x, ids, scores, buf, x.size(0))
+    # 零行的 rank 也要参与 EP 通信。
     mega.fp8_mega_moe(y, l1, l2, buf)
 
 run(x_p, ids_p, scores_p, y_p)  # eager 走统一路径
 graph = torch.cuda.CUDAGraph()
-recorded = []
-buf.set_capture_route_hook(lambda buf, phased: recorded.append(phased))
 with torch.cuda.graph(graph):
     run(x_d, ids_d, scores_d, y_d)  # 例如各卡 32 行，录入 phased
-buf.set_capture_route_hook(None)
 graph.replay()  # 复用录图时的地址和行数
-graph.replay()  # 重放同一张单层图
-if recorded and recorded[-1]:
-    buf.clean_unified_buffer()  # 这次实际切回统一路径
-run(x_p, ids_p, scores_p, y_p)
-run(x_p, ids_p, scores_p, y_p)  # 连续统一，无需再次清理
+graph.replay()
+run(x_p, ids_p, scores_p, y_p)  # 直接切回 eager 统一路径
+graph.replay()  # 同一个 buffer 再次执行 phased
 ```
 
 - 只使用统一 LL/HT 时，设置 `MEGAMOE_W8A8_DECODE_OPT_ENABLE=0`。统一工作区无需 decode 尾部。不编译 phased kernel 也能打包并读取交错布局。
@@ -533,24 +531,44 @@ run(x_p, ids_p, scores_p, y_p)  # 连续统一，无需再次清理
 - 一个通信组可以在不同 rank 使用普通或交错的原始 FP8 pair32。W6 使用自己的回传列序，使用 W6 时请在整组保留 W6。交错布局要求专家位置固定。切换布局要从原始权重重新打包。
 - 局部表和无损 6-bit 载荷只适用于 phased decode。共享权重时按上例关闭这两个开关。单独部署 D 端时可按 §5.5 和 §5.6 启用它们。
 - 自动模式下，打包函数总是使用未压缩的 8-bit FP8 pair32，忽略 grouped 和 compact 请求。`mega.set_megamoe_w8a8_decode_opt_max_tokens(capacity)` 保留为兼容接口，调用顺序不影响打包与选路。INT8 仅在强制 phased 时使用 pair32，其余使用 W6。
-- 在可写的日志目录运行 `op_test/test_mega_moe_auto_phased.py`，分别设置 `MEGAMOE_W8A8_WEIGHT_INTERLEAVE=0` 和 `1`。检查各 rank 实际选路、阈值边界、异长和图重放。`decode_auto=1 capture=1` 表示自动模式正在录图，`capture=0` 表示 eager，`capture=-1` 表示跳过查询。
-- 回归脚本 `op_test/test_mega_moe_unified_pair32.py` 使用图回放检查统一路径与 W6 的输出、同一权重在 phased 路径与普通 pair32 的输出、空路由以及掩码后的缓冲区复用。
 
-#### 5.2.2 由上层管理 stream 和图回放
+#### 5.2.2 共享工作区与图回放
 
-`SymmBuffer.clean_unified_buffer()` 在该 buffer 所在设备的当前 stream 上异步提交专用 GPU kernel `clean_unified_buffer_kernel`。它只写本地三个工作游标、L1 到达计数和 L2 到达掩码。phased 在收尾时已复位接收计数。清理 kernel 保留这些计数、grid barrier 的轮次、token、权重、IPC 数据和跨卡信号，不调用驱动 memset，也不进行主机同步。漏掉必要清理可能造成错误结果或等待不结束。只在具有 phased 空间的共享 W8A8 buffer 上调用此接口。
+自动模式下，框架照常提交预处理、前向和图回放。整图、分段图和 eager 之间均可直接切换，单张图内也可以先执行 phased 再执行统一路径。图回放沿用录制的 kernel 和 buffer 地址。
 
-上层为每个 buffer 串行提交任务。切换 stream 时，先在新 stream 上调用 `current.wait_stream(previous)` 或等待上一笔结束事件，再清理和写入下一批输入。同一 buffer 不允许无依赖地并发读写。所有 EP rank 在同一阶段一起录图或一起执行 eager，并按相同顺序重放图。
+**从旧版 SGLang 接入迁移时**，在所有 rank 升级 wheel，移除为 P/D 切换添加的 `MegaMoEGraph` 包装、路径记录、回调注册以及预处理和 replay 前的清理调用。重启服务并用新版 kernel 重新录图。旧图仍使用旧版 kernel，不能省略原来的清理步骤。
 
-可用 `buf.set_capture_route_hook(hook)` 注册 `hook(buf, phased)`。自动模式录图时，全组判定完路径后、提交 kernel 前调用。传入 `None` 取消注册。强制模式、eager 和 replay 均不触发。图管理器按以下规则处理。
+同一 buffer 的前后两次使用必须有顺序依赖。同一 stream 上直接提交即可。跨 stream 时，在写入下一批输入前通过已有的 stream 依赖或事件等待上一笔工作完成。复位本地元数据不能保证并发读写安全。所有 EP rank 应一起录图或一起执行 eager，并按相同顺序回放。
 
-1. 每张图或分段图的每一段分别记录该 buffer 的首个和末个路径。录制期间不修改已提交工作的路径。图内从 phased 切回统一时，调用清理接口，将这次清理直接录入图。
-2. 提交 replay 前，按实际上一笔的末路径和本图的首路径判断是否需要清理，提交后将末路径记为本图末路径。自动模式 eager 总是统一，实际 warmup 也按 eager 处理。分段之间的 eager 操作遵循同一规则。
-3. SGLang 的 HCU DeepGEMM FP8 接入在共享 buffer 创建时注册回调，在预处理前和整图或各分段 replay 前处理依赖与切换。整个服务保持选路开关不变。强制 `0` 或 `1` 的服务只执行单一路径。
+旧版重叠调度在 phased 入口初始化队列，退出时留下的状态会被下一次统一 kernel 读到。现在 phased 复用原有的 G1/G2 完成屏障，在 combine 后复位三个游标、用过的 L1 到达计数和 L2 队列描述符。G1 动态游标从零开始计数，领取任务时跳过已静态分配的首批任务。空输入的 rank 同样参与收尾。切换路径无需额外的清理 kernel、屏障或主机同步。
 
-SGLang 需要配套接入后再启用自动模式。已接入的入口为 `FullCudaGraphBackend` 和 `BreakableCUDAGraph`。新增图执行器时，在实际 capture 的上下文内用 `with MegaMoEGraph() as plan` 包住要录制的前向，按图保存 plan，每次 `graph.replay()` 前调用对应的 `plan.prepare_replay()`。只有调用 DeepGEMM 的上层能看到这些 replay 的真实顺序。
+保留两个可选接口。
 
-使用启动脚本时还要核对服务进程最终环境。某些独立 decode 启动分支会替未设置的开关补上 `MEGAMOE_W8A8_DECODE_OPT_ENABLE=1`，从而强制 phased。联合服务的自动选路要求最终仍未设置该变量。预热检查应同时看到 `decode_auto=1 capture=0` 的 eager HT 和 `decode_auto=1 capture=1` 的小行数 DECODE。
+- `buf.clean_unified_buffer()` 兼容已有调用方。它在当前 stream 异步清零共享 W8A8 buffer 的三个本地游标、L1 到达计数和 L2 掩码，保留接收计数、grid barrier 轮次、token、权重、IPC 数据和跨卡信号。正常切换无需调用。
+- `buf.set_capture_route_hook(hook)` 可用于诊断。仅在自动模式录图时，全组判定完路径后、提交 kernel 前调用 `hook(buf, phased)`。强制模式、eager 和 replay 均不触发。传入 `None` 取消注册。
+
+#### 5.2.3 验证选路和共享工作区
+
+使用启动脚本时，核对服务进程的最终环境。某些独立 decode 启动分支会补上 `MEGAMOE_W8A8_DECODE_OPT_ENABLE=1`，从而强制 phased。使用默认自动模式时，保持该变量和 `MEGAMOE_W8A8_DECODE_OPT_THRESHOLD` 未设置。预热时检查大批量 eager prefill 的 `decode_auto=1 capture=0` 和 `-> HT`，以及满足条件的小批量录图的 `decode_auto=1 capture=1` 和 `-> DECODE`。`capture=-1` 表示跳过了录图状态查询。计时前关闭配置日志。
+
+安装包含统一和 phased 实例的 wheel 后，在 8 卡环境从仓库根目录运行以下回归。脚本会自行打开配置日志。每种布局应有 8 条 `[auto-phased]` 的 `PASS` 记录。
+
+```bash
+(
+    set -e
+    root=$PWD
+    mkdir -p "$root/megamoe/log"
+    cd "$(mktemp -d "$root/megamoe/log/auto_phased_$(date +%m%d_%H%M)_XXXXXX")"
+    pwd
+    for layout in 0 1; do
+        DG_MEGA_DISABLE_RING=1 MEGAMOE_W8A8_WEIGHT_INTERLEAVE=$layout \
+            python3 "$root/op_test/test_mega_moe_auto_phased.py" > "layout_$layout.log" 2>&1
+        grep -F '[auto-phased]' "layout_$layout.log"
+    done
+)
+```
+
+脚本检查 256/257 行边界、各 rank 行数不同的情况，以及 32 和 192 行的调度。混合图用同一个 buffer 依次执行 `32 → 257 → 192 → 32 → 257 → 0 → 257` 行，重复回放三次。该图不注册回调、不调用清理接口，逐项比对非空输出与对应路径的强制执行结果，并检查零行后能直接切回 HT。另可运行 `op_test/test_mega_moe_unified_pair32.py` 检查 W6、普通和交错 pair32 的输出及空路由、掩码后的缓冲区复用。
 
 ### 5.3 环境变量
 
@@ -699,7 +717,7 @@ graph replay 回归脚本 `op_test/test_mega_moe_decode_interleaved.py` 接收 `
 | fabric build config / buffer API | `csrc/megamoe/mega_moe.cu:1635-1653`、`:229-309`、`:1700-1711` |
 | LL/HT 分档与运行时开关 | `csrc/megamoe/mega_moe.cu:577-631` |
 | peer memory 选择与校验 | `deepgemm/mega/mega_moe.py:79-140` |
-| Decode phased 判定 / 告警 | `deepgemm/mega/mega_moe.py:110-193`、`csrc/megamoe/mega_moe.cu:720-781` |
-| Decode phased 实现 | `csrc/megamoe/kernels/decode_phased/`、`megamoe/decode_phased_migration_plan.md` |
+| phased 选路与 EP 判定 | `csrc/megamoe/mega_moe.cu` 的 `fp8_mega_moe_launch`、`deepgemm/mega/mega_moe.py` 的 `SymmBuffer._capture_vote` |
+| phased 工作队列复位 | `csrc/megamoe/kernels/decode_phased/decode_kernel.cuh` 的 `mega_moe_fp8_kernel_decode_tail32` |
 | 测试脚本默认值 / 环境变量 | `op_test/test_mega_moe_fp8.py:30-115` |
 | 多机启动 / shape 覆盖 | `op_test/test_mega_moe_fp8.py:1730-1780` |

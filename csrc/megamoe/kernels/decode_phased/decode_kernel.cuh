@@ -1027,22 +1027,6 @@ void mega_moe_fp8_kernel_decode_tail32(
                                        reinterpret_cast<intptr_t>(sym_buffer);
         }
     }
-    if constexpr (overlap) {
-        // These rank-local arrival words do not carry dispatch or Ring state.
-        for (uint32_t i = block * blockDim.x + threadIdx.x; i < workspace.num_l1_pool_blocks;
-             i += kBlocks * blockDim.x)
-            *workspace.get_l1_arrival_count_ptr(i) = 0;
-        // Decode owns this storage while its persistent kernel is running.
-        // The unified kernel uses the same words as its L2 arrival masks.
-        for (uint32_t i = block * blockDim.x + threadIdx.x; i < workspace.num_max_pool_blocks;
-             i += kBlocks * blockDim.x)
-            *workspace.get_l2_arrival_mask_ptr(i) = 0;
-        if (block == 0 && threadIdx.x == 0) {
-            if constexpr (queue_g1) *workspace.get_dispatch_chunk_cursor_ptr() = g1_blocks;
-            *workspace.get_l1_tile_cursor_ptr() = 0;
-            *workspace.get_l2_tile_cursor_ptr() = 0;
-        }
-    }
     using Packets = decode_pair32::DispatchPackets;
     Packets packets{};
     __shared__ bool staged;
@@ -1361,7 +1345,8 @@ void mega_moe_fp8_kernel_decode_tail32(
                     const uint32_t prior = __hip_atomic_fetch_add(
                         arrivals, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
                     if constexpr (queue_g1) {
-                        next_g1 = __hip_atomic_fetch_add(workspace.get_dispatch_chunk_cursor_ptr(), 1u,
+                        // The cursor counts dynamic tickets, after the static first pass.
+                        next_g1 = g1_blocks + __hip_atomic_fetch_add(workspace.get_dispatch_chunk_cursor_ptr(), 1u,
                             __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
                     }
                     overlap_ticket = prior + 1;
@@ -1758,6 +1743,26 @@ void mega_moe_fp8_kernel_decode_tail32(
         for (uint32_t c = 0; c < 8; ++c) elements[c] = hip_bfloat16(values[c]);
         reinterpret_cast<int4*>(y + token * hidden)[elem] = result;
     }
+    // The existing completion barrier has retired all G1 and G2 users.
+    // Combine does not consult the local work queues, even on empty ranks.
+    if constexpr (overlap) {
+        // Give cleanup to the CTAs with the fewest combine jobs first.
+        const uint32_t tid = (kBlocks - 1 - block) * blockDim.x + threadIdx.x;
+        if (tid == 0) {
+            *workspace.get_dispatch_chunk_cursor_ptr() = 0;
+            *workspace.get_l1_tile_cursor_ptr() = 0;
+            *workspace.get_l2_tile_cursor_ptr() = 0;
+        }
+        // Fixed placement may have holes. Dense fallback packs groups
+        // contiguously. Streaming publishes one progress word per CTA.
+        const uint32_t fixed_span = fixed_pool ? experts_per_rank * (fixed_rows / rows) : 0u;
+        const uint32_t span = stream ? kBlocks : (group_count > fixed_span ? group_count : fixed_span);
+        for (uint32_t i = tid; i < span; i += kBlocks * blockDim.x)
+            *workspace.get_l1_arrival_count_ptr(i) = 0;
+        for (uint32_t i = tid; i < group_count; i += kBlocks * blockDim.x)
+            *workspace.get_l2_arrival_mask_ptr(i) = 0;
+    }
+
     phase_profile_stamp(profile, 7);
 #endif
 }

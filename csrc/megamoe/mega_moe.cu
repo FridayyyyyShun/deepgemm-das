@@ -783,9 +783,8 @@ static void mega_moe_check_arch() {
     (void)mega_moe_check_arch_and_get_sms();
 }
 
-// The overlapped phased schedule reuses three cursors, the L1 arrivals
-// and the L2 masks for its work queues. Its completion already resets the
-// receive counts. All remaining state here is rank-local.
+// Optional compatibility reset. Both schedules restore the shared queue
+// state before returning. Leave receive counts and barrier epochs alone.
 __global__ void clean_unified_buffer_kernel(HCUMegaMoeWorkspace<> workspace) {
     const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
     if (tid == 0) {

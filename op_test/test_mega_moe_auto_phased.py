@@ -7,8 +7,9 @@ Run from a writable log directory with an installed wheel. Run once with
 MEGAMOE_W8A8_WEIGHT_INTERLEAVE=0 and once with it set to 1.
 """
 
+from contextlib import contextmanager
 import os
-from pathlib import Path
+import tempfile
 
 import torch
 import torch.distributed as dist
@@ -17,6 +18,24 @@ import torch.multiprocessing as mp
 
 ENABLE = "MEGAMOE_W8A8_DECODE_OPT_ENABLE"
 THRESHOLD = "MEGAMOE_W8A8_DECODE_OPT_THRESHOLD"
+
+
+@contextmanager
+def _capture_config():
+    """Read the C++ launcher diagnostic and forward it to the test log."""
+    lines = []
+    with tempfile.TemporaryFile(dir=".") as capture:
+        stderr = os.dup(2)
+        try:
+            os.dup2(capture.fileno(), 2)
+            yield lines
+        finally:
+            os.dup2(stderr, 2)
+            os.close(stderr)
+            capture.seek(0)
+            data = capture.read()
+            os.write(2, data)
+            lines.extend(s for s in data.decode(errors="replace").splitlines() if "[cfg] rank=" in s)
 
 
 def _worker(rank):
@@ -42,17 +61,15 @@ def _worker(rank):
     x = torch.randn((257, hidden), dtype=torch.bfloat16, device=rank)
     ids, scores = _routes(rank, [257] * 8, topk, experts)
     stream = torch.cuda.Stream()
-    cfg = Path(f"megamoe_cfg_rank{rank}.log")
     graphs = []
+    automatic = {}
     recorded = []
     buf.set_capture_route_hook(lambda buffer, phased: recorded.append((buffer, phased)))
-    last_phased = False
 
-    def before_submit(phased):
-        nonlocal last_phased
-        if last_phased and not phased:
-            buf.clean_unified_buffer()
-        last_phased = phased
+    def launch(rows, y):
+        if rows:
+            mega.mega_moe_preprocess(x[:rows], ids[:rows], scores[:rows], buf, rows)
+        mega.fp8_mega_moe(y, *weights, buf)
 
     def run(rows, mode, capture, phased):
         if mode is None:
@@ -61,24 +78,19 @@ def _worker(rank):
             os.environ[ENABLE] = str(mode)
         y = torch.full_like(x[:rows], float("nan"))
 
-        def launch():
-            mega.mega_moe_preprocess(x[:rows], ids[:rows], scores[:rows], buf, rows)
-            mega.fp8_mega_moe(y, *weights, buf)
-
         graph = None
         recorded.clear()
-        if capture:
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, stream=stream):
-                launch()
-            before_submit(phased)
-            graph.replay()
-        else:
-            before_submit(phased)
-            launch()
+        with _capture_config() as lines:
+            if capture:
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=stream):
+                    launch(rows, y)
+                graph.replay()
+            else:
+                launch(rows, y)
         torch.cuda.synchronize()
         assert recorded == ([(buf, phased)] if capture and mode is None else [])
-        line = cfg.read_text().splitlines()[-1]
+        line, = lines
         assert f"tokens={rows} max=4096 " in line and "pair32=1 ring=0" in line, line
         assert f"decode_auto={int(mode is None)} capture={int(capture) if mode is None else -1}" in line, line
         assert f"decode_interleaved={interleave} " in line and "decode_grouped=0 " in line, line
@@ -100,7 +112,8 @@ def _worker(rank):
         _, eager = run(rows, None, False, False)
         assert torch.equal(eager, unified)
         graph, y = run(rows, None, True, rows <= 256)
-        graphs.append((graph, y, phased if rows <= 256 else unified, rows <= 256))
+        automatic[rows] = phased if rows <= 256 else unified
+        graphs.append((graph, y, automatic[rows]))
         if rows in (32, 192):
             # Replay against the original grid with the same weights and routes.
             os.environ["DG_MEGA_DECODE_BM"] = "16" if rows == 32 else "48"
@@ -110,20 +123,38 @@ def _worker(rank):
         if rows in (32, 257):
             force = int(rows > 256)
             graph, y = run(rows, force, True, force)
-            graphs.append((graph, y, phased if force else unified, bool(force)))
+            graphs.append((graph, y, phased if force else unified))
+
+    # No observer, transition bookkeeping or cleanup, even inside one graph.
+    buf.set_capture_route_hook(None)
+    os.environ.pop(ENABLE, None)
+    # Empty decode still takes queue tickets. Follow it immediately with HT.
+    automatic[0] = x[:0]
+    sequence = (32, 257, 192, 32, 257, 0, 257)
+    outputs = [torch.empty_like(automatic[n]) for n in sequence]
+    mixed = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(mixed, stream=stream):
+        for n, out in zip(sequence, outputs):
+            launch(n, out)
+    for _ in range(3):
+        for out in outputs:
+            out.fill_(float("nan"))
+        mixed.replay()
+        for n, out in zip(sequence, outputs):
+            assert torch.equal(out, automatic[n])
 
     # One sender above the configured cutoff must keep all peers on unified.
+    buf.set_capture_route_hook(lambda buffer, phased: recorded.append((buffer, phased)))
     os.environ[THRESHOLD] = "31"
     rows = 32 if rank == 0 else 16
     _, unified = run(rows, 0, False, False)
     graph, y = run(rows, None, True, False)
-    graphs.append((graph, y, unified, False))
+    graphs.append((graph, y, unified))
     os.environ[ENABLE] = "0"
     recorded.clear()
-    for graph, y, reference, phased in graphs * 2:
+    for graph, y, reference in graphs * 2:
         assert torch.equal(y, reference)
         y.fill_(float("nan"))
-        before_submit(phased)
         graph.replay()
         assert torch.equal(y, reference)
     assert not recorded
@@ -137,7 +168,8 @@ if __name__ == "__main__":
     os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
     os.environ.setdefault("MASTER_PORT", "29500")
     os.environ.setdefault("MEGAMOE_W8A8_WEIGHT_INTERLEAVE", "0")
-    os.environ["DG_MEGA_CFG_LOG"] = "1"
+    os.environ.pop("DG_MEGA_CFG_LOG", None)
+    os.environ["DG_MEGA_CFG_VERBOSE"] = "1"
     os.environ.pop("DG_MEGA_DECODE_BM", None)
     os.environ.pop("DG_MEGA_DECODE_VARIANT", None)
     os.environ.pop(ENABLE, None)

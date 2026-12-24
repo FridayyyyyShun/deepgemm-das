@@ -707,11 +707,12 @@ class SymmBuffer:
                 self._w4a8_hang_fix = W4A8HangFix(self, _C)
 
     def clean_unified_buffer(self) -> None:
-        """Prepare a shared W8A8 buffer for unified work after phased work.
+        """Optionally reset local queue metadata on a shared W8A8 buffer.
 
-        Enqueue a local sync-metadata reset on the current stream. The caller
-        orders it after the last phased use and before the first unified use
-        on every EP rank, including graph replay. No token or IPC data is reset.
+        Phased and unified kernels restore their own queues. Switching between
+        them, including during graph replay, needs no explicit reset. This
+        compatibility operation runs on the current stream and leaves token
+        and IPC data intact. Order it after any previous use of the buffer.
         """
         if not self.decode or self.local_buffer is None:
             raise RuntimeError("clean_unified_buffer requires a live shared W8A8 buffer")
@@ -722,8 +723,8 @@ class SymmBuffer:
         """Observe (buffer, phased) before each automatic graph launch is recorded.
 
         The hook is never called on replay, eager launches or forced routes.
-        It lets the graph owner track actual graph boundaries without repeating
-        the token threshold or the EP vote. Pass None to unregister.
+        This optional diagnostic hook has no role in buffer reuse or route
+        selection. Pass None to unregister.
         """
         self._capture_route_hook = hook
 
