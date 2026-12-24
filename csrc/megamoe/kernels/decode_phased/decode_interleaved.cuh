@@ -199,6 +199,15 @@ constexpr uint32_t kPacketRows = 64;
 constexpr uint32_t kPacketScatterRows = 48;
 constexpr uint32_t kPacketScratchBytes = 2 * kPacketScatterRows * 128;
 constexpr uint32_t kDispatchBlocks = 64 * kPacketCTAsPerCU;
+
+// Raw V4.1 EPLB on 64 CUs. Push needs a CTA per mailbox. Pull can
+// use a smaller grid because each wave strides over its peer's rows.
+constexpr uint32_t kRawPullBlocks = 3 * 64;
+constexpr RawGrid raw_eplb_grid(bool interleaved, bool large, bool push) {
+    if (large) return {push ? kDispatchBlocks : kRawPullBlocks, 4};
+    return {interleaved ? 60u : 64u, 8};
+}
+
 constexpr uint32_t kPacketMaxExpertsPerRank = 64;  // one expert per wave lane
 
 // This predicate is shared by the IPC allocator and *all* decode grids.

@@ -1348,7 +1348,13 @@ static void fp8_mega_moe_launch(
     }();
     const char* decode_variant = std::getenv("DG_MEGA_DECODE_VARIANT");
     const bool packed_decode = !decode_variant || std::strcmp(decode_variant, "phased") != 0;
-    const bool specialized_decode = packed_decode && interleaved && decode_bm == 16 &&
+    // Only the uncompressed EPLB grids change. Explicit BM overrides,
+    // other topologies and larger forced batches retain their old kernels.
+    const bool raw_eplb = packed_decode && !decode_bm_env && pair32_weights &&
+        !is_int8 && !palette_l1 && !grouped && num_sms == 64 && num_tokens <= 256 &&
+        num_topk == 6 && decode_pair32::eplb_topology(num_topk, num_experts_per_rank, num_ranks) &&
+        hidden == 5120 && intermediate_hidden == 2304;
+    const bool specialized_decode = packed_decode && (interleaved || raw_eplb) && decode_bm == 16 &&
         decode_pair32::direct_topology(num_topk, num_experts_per_rank, num_ranks);
     const bool decode_private_a = specialized_decode && palette_l1 && !grouped && num_tokens <= 4;
     const bool direct_decode = specialized_decode && num_tokens <= 32 &&
@@ -1360,11 +1366,14 @@ static void fp8_mega_moe_launch(
     // and shares the count slots with the other phased grids.
     const bool large_decode_pull = num_max_tokens_per_rank == 4096 && num_tokens <= num_max_tokens_per_rank &&
         decode_pair32::direct_topology(num_topk, num_experts_per_rank, num_ranks);
-    const bool large_decode_grid = !decode_bm_env && striped && (packet_dispatch || large_decode_pull) &&
+    const bool large_decode_grid = !decode_bm_env && (striped || raw_eplb) && (packet_dispatch || large_decode_pull) &&
         decode_pair32::packet_grid_eligible(num_topk, num_sms, decode_bm, packed_decode);
-    const auto raw_grid = grouped ? decode_pair32::grouped_grid(num_sms, large_decode_grid)
-                                  : decode_pair32::small_raw_grid(num_topk, num_sms);
-    const int decode_columns = interleaved && (decode_bm < 48 || large_decode_grid) ? 128 : 256;
+    const bool use_raw_eplb_grid = raw_eplb && (direct_decode || large_decode_grid);
+    const auto raw_grid = use_raw_eplb_grid
+        ? decode_pair32::raw_eplb_grid(interleaved, large_decode_grid, packet_dispatch)
+        : grouped ? decode_pair32::grouped_grid(num_sms, large_decode_grid)
+                  : decode_pair32::small_raw_grid(num_topk, num_sms);
+    const int decode_columns = large_decode_grid || (interleaved && decode_bm < 48) ? 128 : 256;
     const int decode_waves = decode_bm == 48 && !large_decode_grid ? 8 : 4;
     const size_t smem_bytes_decode = direct_decode && grouped ? decode_pair32::kGroupedScratchBytes :
         large_decode_grid ? decode_pair32::kPacketScratchBytes :
@@ -1820,8 +1829,9 @@ static void fp8_mega_moe_launch(
             cfg_math = 8;
             cfg_lb = 512;
         }
-        const bool wide_g1 = large_decode_grid || wide || (interleaved && palette_l1 && !grouped && !decode_private_a) ||
-                             (decode_bm == 48 && (interleaved || palette_l1));
+        const bool wide_g1 = large_decode_grid ? grouped :
+            wide || (interleaved && palette_l1 && !grouped && !decode_private_a) ||
+            (decode_bm == 48 && (interleaved || palette_l1));
         const int g1_bn = wide_g1 ? 256 : 128;
         const int decode_grid = small_raw || large_decode_grid ? raw_grid.blocks :
             num_sms * (decode_bm == 48 ? kDecodeBM48CTAsPerCU : 3);
@@ -2275,13 +2285,17 @@ static void fp8_mega_moe_launch(
                 TOPK_, H_, IH_, EPR_, NR_, decode_blocks, BM_, SCHED_, PACKED_, FUSED_, INT8_>( \
                     palette_l1, num_tokens, clamp_after_silu); \
             if constexpr ((H_) == 5120 && (IH_) == 2304 && !(INT8_)) { \
-                if (interleaved) { \
+                if (small_raw || large_decode_grid) { \
+                    launch_blocks = raw_grid.blocks; \
+                    decode_threads = raw_grid.waves * kWarpSize; \
+                } \
+                if (use_raw_eplb_grid) { \
+                    decode_kernel = interleaved \
+                        ? tail32::select_raw_eplb<true>(num_max_tokens_per_rank, large_decode_grid) \
+                        : tail32::select_raw_eplb<false>(num_max_tokens_per_rank, large_decode_grid); \
+                } else if (interleaved) { \
                     constexpr bool eplb = decode_pair32::eplb_topology(TOPK_, EPR_, NR_); \
                     constexpr auto epr = eplb ? (EPR_) : 0; \
-                    if (small_raw || large_decode_grid) { \
-                        launch_blocks = raw_grid.blocks; \
-                        decode_threads = raw_grid.waves * kWarpSize; \
-                    } \
                     if (grouped) { \
                         decode_kernel = tail32::select_grouped_decode<TOPK_, epr, NUM_SMS, BM_, SCHED_, PACKED_, FUSED_>( \
                             direct_decode, num_max_tokens_per_rank, striped, large_decode_grid); \

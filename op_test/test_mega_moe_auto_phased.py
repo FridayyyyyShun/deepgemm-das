@@ -84,19 +84,30 @@ def _worker(rank):
         assert f"decode_interleaved={interleave} " in line and "decode_grouped=0 " in line, line
         assert (" -> DECODE " if phased else " -> HT ") in line, line
         assert f"decode_weight_bits={8 if phased else 0} " in line, line
+        if phased and "sms=64 " in line and "DG_MEGA_DECODE_BM" not in os.environ:
+            if rows == 32:
+                assert "DECODE BM16 BN256" in line and "decode_fixed32=1" in line, line
+            if rows == 192:
+                assert "DECODE BM64 BN128" in line and "decode_bm64_push=0" in line, line
         assert torch.isfinite(y).all() and y.count_nonzero(), line
         return graph, y
 
     # Each family's forced eager output is its own oracle. Their activation
     # and return quantization differ, so compare like with like.
-    for rows in (32, 256, 257):
+    for rows in (32, 192, 256, 257):
         _, unified = run(rows, 0, False, False)
         _, phased = run(rows, 1, False, True)
         _, eager = run(rows, None, False, False)
         assert torch.equal(eager, unified)
         graph, y = run(rows, None, True, rows <= 256)
         graphs.append((graph, y, phased if rows <= 256 else unified, rows <= 256))
-        if rows != 256:
+        if rows in (32, 192):
+            # Replay against the original grid with the same weights and routes.
+            os.environ["DG_MEGA_DECODE_BM"] = "16" if rows == 32 else "48"
+            _, reference = run(rows, 1, False, True)
+            del os.environ["DG_MEGA_DECODE_BM"]
+            assert torch.equal(y, reference)
+        if rows in (32, 257):
             force = int(rows > 256)
             graph, y = run(rows, force, True, force)
             graphs.append((graph, y, phased if force else unified, bool(force)))
@@ -127,6 +138,8 @@ if __name__ == "__main__":
     os.environ.setdefault("MASTER_PORT", "29500")
     os.environ.setdefault("MEGAMOE_W8A8_WEIGHT_INTERLEAVE", "0")
     os.environ["DG_MEGA_CFG_LOG"] = "1"
+    os.environ.pop("DG_MEGA_DECODE_BM", None)
+    os.environ.pop("DG_MEGA_DECODE_VARIANT", None)
     os.environ.pop(ENABLE, None)
     os.environ.pop(THRESHOLD, None)
     mp.spawn(_worker, nprocs=8, join=True)
