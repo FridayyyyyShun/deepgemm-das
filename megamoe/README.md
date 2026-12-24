@@ -1,6 +1,6 @@
 # megamoe
 
-HCU gfx938 上的 MegaMoE（FP8 W8A8）实现：把 dispatch → grouped GEMM → SiLU/quant → grouped GEMM → combine 融合成单个 kernel，LL / HT 共用一套 split-block 主体；另提供 **decode phased** 小 token 专用后端（仅 PD 分离 D 端开启，见 §5）。对称内存支持**节点内 HIP IPC** 与**超节点 HIP fabric** 两条传输路径，运行时切换。
+HCU gfx938 上的 MegaMoE（FP8 W8A8）把 dispatch、两次 grouped GEMM、SwiGLU、量化和 combine 融合到一个 kernel。LL 和 HT 使用同一个 split-block 主体。独立的 phased decode 后端面向小批量请求。两类 kernel 可以直接共用普通或交错 pair32 权重（见 §5）。对称内存可在节点内 HIP IPC 和超节点 HIP fabric 之间切换。
 
 fabric 依赖 DTK 26.10+ 才提供的 `<hip/hip_hsa_ext.h>`，构建时用 `__has_include` 探测：头文件存在则 fabric 编入 `_C`，不存在则整段跳过，MegaMoE 退化为仅 HIP IPC。旧 DTK（如 26.04）因此仍可正常出包。
 
@@ -24,7 +24,8 @@ DeepGEMM/
 │       ├── buffer_layout.cuh        # sym_buffer / pool 布局与切片
 │       ├── comm.cuh                 # rank barrier / 子集 barrier / grid sync
 │       ├── gemm_device.cuh          # LL MFMA FP8 GEMM 设备函数
-│       ├── gemm_device_ht.cuh       # HT GEMM 设备函数（Marlin w6 / LDS）
+│       ├── gemm_device_ht.cuh       # HT GEMM 设备函数（pair32、W6、LDS）
+│       ├── unified_pair32.cuh       # LL / HT 直接读取普通和交错 pair32
 │       ├── activation_device.cuh    # SwiGLU + per-token channel-wise FP8 量化
 │       ├── warp_reduce.cuh          # 64-lane warp 归约原语（DeepEP utils.cuh 等价实现）
 │       └── decode_phased/           # decode 专用小 token 后端（PD 分离 D 端，见 §5）
@@ -53,7 +54,7 @@ DeepGEMM/
 | Python API | `deepgemm/mega/mega_moe.py` | `SymmBuffer` 分配缓冲 / 交换句柄 / 安装 peer 指针；权重变换；`fp8_mega_moe` |
 | Host launcher | `csrc/megamoe/mega_moe.cu` | 计算 buffer 尺寸、IPC/fabric 分配、按 `expected_tokens_per_expert` 选 LL/HT 分档、launch |
 | Device kernel | `kernels/mega_moe_kernel_unified.cuh` | dispatch-pull → L1 SwiGLU/quant → L2 → combine-reduce，跨 rank system-scope 同步 |
-| Decode kernel | `kernels/decode_phased/decode_kernel.cuh` | 小 token 专用：源驱动 dispatch + 全 grid 相位屏障 + pair32 权重 + packed scatter + fused completion（仅 PD 分离 D 端） |
+| Decode kernel | `kernels/decode_phased/decode_kernel.cuh` | 小 token 专用：源驱动 dispatch + 全 grid 相位屏障 + pair32 权重 + packed scatter + fused completion |
 | 测试 | `op_test/test_mega_moe_fp8.py` | DeepEP 参考路径 vs 融合 kernel，精度 + 耗时 |
 
 `deepgemm/mega/__init__.py` 导出：`SymmBuffer`、`get_symm_buffer_for_mega_moe`、`transform_weights_for_mega_moe`、`transform_fp8_weights_for_mega_moe`、`transform_int8_weights_for_mega_moe`、`interleave_gate_up_weights`、`interleave_gate_up_scales`、`fp8_mega_moe`、`mega_moe_preprocess`。
@@ -166,16 +167,18 @@ PYTHONPATH=. HIP_VISIBLE_DEVICES=0,1,2,3 python3 op_test/test_mega_moe_fp8.py 4 
   | `normal` | 强制 normal / HT ref |
 
   日志 `[REF-FW] DG_REF_MODE=ll -> low_latency` 可确认实际选择。
-- **fused kernel** 由 C++ host launcher 按 `expected_tokens_per_expert` 自动分档（`mega_moe.cu:580-631`）：`<=12` → LL BM16、`<=24` → LL BM32、`<=56` → HT BM64、`>56` → HT BM128；覆盖阈值 `DG_MEGA_HT_EXPECTED` 默认 **13.0**，Python 侧没有阈值。若 decode 被显式打开（`MEGAMOE_W8A8_DECODE_OPT_ENABLE=1`），或未设置时容量 `<= MEGAMOE_W8A8_DECODE_OPT_THRESHOLD` 且命中 §5 的 shape，则 **decode phased 优先于该分档**（权重已按 pair32 打包，不能再进 HT）。
+- **统一 kernel** 在 C++ launcher 内依据每专家预计 token 数选择 LL 或 HT。通用分界为 13，V4.1 EPLB 有单独的阈值。V4.1 的 HT 在预计行数不超过 32 时选择 BM64，更大时选择 BM128。满足缓冲区、权重和 shape 条件的 phased decode 优先于此分档。
 
-关闭 phased decode 时，常规均衡场景下 `32` token 走 LL，`4096` token 走 HT。D 实例启用 phased decode 后按本地实际 token 数选 BM。容量大于自动阈值时，如需为小批量 decode 保留较大的缓冲区，按 §5.6 显式开启。
+V4.1 EPLB 的统一 FP8 路径在 64 CU、EP8、非 Ring、fast math、同 lane gate/up 和 INT8 回传条件下提前选择 HT。未显式指定 LL 分块时，topk6 每卡 52 个专家从每卡 1 token 起、topk3 每卡 20 个专家从每卡 8 token 起选 HT。举例来说，topk6 的 64 token 走 HT BM64，4096 token 走 HT BM128。W6、普通 pair32 和交错 pair32 使用相同分档。EP4 和其它拓扑沿用通用分界。空卡仍根据全局总数或缓冲区容量判断可能收到的负载。
+
+`DG_MEGA_HT_EXPECTED` 以每专家预计 token 数覆盖分界，优先于按每卡 token 数设置的 `DG_MEGA_HT_THRESHOLD`。设 `DG_MEGA_HT_EXPECTED=13` 可复现原来的分界。BM64 使用 HT 原生整行量化，和 LL 的中间量化粒度不同。比较权重布局时应保持计算路径相同。交错布局在 LL 内按 K16 划分本地激活，第一层每组 4 行，第二层每组 16 行。phased decode 仍按本地实际 token 数选 BM。如需在大缓冲区上启用 phased decode，见 §5.6。
 
 **V4.1 4K prefill 的 BM128 优化**
 
 - 在 gfx938、64 CU、EP8 上，`hidden=5120`、`ih=2304`、topk 为 6 或 3 的 FP8 统一内核支持按运行时专家数调度。总专家数需能被 EP 大小整除，每个 rank 支持 1–256 个专家。包含通用实例的 wheel 可直接按新专家数分配缓冲区并准备权重。只保留指定拓扑的测试 wheel 受其构建范围限制。
-- 非 Ring 专用优化自动选用，要求命中 BM128/BN768、12 wave、4 个分发 CU、fast math 和整行 FP8 量化配置。它在本卡汇总路由计数、跨专家复用拉取行，并以每页 64 个专家调度 GEMM。L1/L2 增加 M48/M80 短块并重叠 K128 读取与计算。整行 FP8 量化预取三批数据，L2 直接从 MMAC 寄存器写回 INT8。
+- EP4、topk6、每 rank 52 个专家在非 Ring 下也可沿用 EP8 的优化。专用优化要求命中 BM128/BN768、12 wave、4 个分发 CU、fast math 和整行 FP8 量化配置。它在本卡汇总路由计数、跨专家复用拉取行，并以每页 64 个专家调度 GEMM。L1/L2 增加 M48/M80 短块并重叠 K128 读取与计算。整行 FP8 量化预取三批数据，L2 直接从 MMAC 寄存器写回 INT8。
 - 复现非 Ring 性能时，在所有 rank 创建缓冲区之前设置 `DG_MEGA_DISABLE_RING=1` 和 `MEGAMOE_W8A8_DECODE_OPT_ENABLE=0`。非 Ring 路径保留完整的 L1 暂存区，便于不同专家复用已拉取的 token，代价是占用更多显存。
-- 对包含两种实例的 wheel，执行 `unset DG_MEGA_DISABLE_RING DG_MEGA_ENABLE_RING` 可恢复自动选路。默认阈值下，V4.1 EPLB、EP8、每 rank 容量 4096 的 prefill 会启用 Ring，循环使用 L1 槽位。开关按变量是否存在判断，`DG_MEGA_DISABLE_RING=0` 仍会关闭 Ring，且优先于 `DG_MEGA_ENABLE_RING`。切换时请统一重启各 rank 并重新分配缓冲区。
+- 对包含两种实例的 wheel，保留 `MEGAMOE_W8A8_DECODE_OPT_ENABLE=0` 并执行 `unset DG_MEGA_DISABLE_RING DG_MEGA_ENABLE_RING`，可恢复统一专用缓冲区的 Ring 自动策略。默认阈值下，V4.1 EPLB、EP8、每 rank 容量 4096 的 prefill 会启用 Ring，循环使用 L1 槽位。共享 phased 工作区时始终保留完整的非 Ring 池。开关按变量是否存在判断，`DG_MEGA_DISABLE_RING=0` 仍会关闭 Ring，且优先于 `DG_MEGA_ENABLE_RING`。切换时请统一重启各 rank 并重新分配缓冲区。
 - 用 `DG_MEGA_CFG_VERBOSE=1` 核对 `HT BM128l2w12 BN768 ndisp=4 sms=64`、`fast_math=1`、`row_scale=1` 和 `packed_return=int8`，计时前清除该变量。Ring 路径也可显示相同字段，复现非 Ring 数据时须同时核对环境变量。HT 沿用 8bit FP8 权重，§5 的 6bit 权重选项仅用于 phased decode。S3 同 wheel 的 4K 和 32K TTFT 对照保存在本地 `megamoe/perf_history.md`。
 - V4.1 统一内核的 LL、BM64 和 BM128 共用新的 INT8 回传布局。同一 EP 组应一次升级所有 rank，避免新旧布局混用。框架调用接口保持不变。
 
@@ -222,12 +225,12 @@ PYTHONPATH=. HIP_VISIBLE_DEVICES=0,1,2,3 python3 op_test/test_mega_moe_fp8.py 4 
 | `DG_MEGA_PEER_MEMORY` | 选择 IPC / fabric（见 4.2） |
 | `MEGAMOE_HCU_PEER_MEMORY` | 上者的兼容别名 |
 | `DG_MEGA_CFG_ALLGATHER` / `DG_MEGA_TOPK_STATS` | token 总数 all-gather / topk 统计 |
-| `MEGAMOE_W8A8_DECODE_OPT_ENABLE` | 不设置时按容量自动：`num_max_tokens_per_rank <= threshold` 开启；`1` 强制开，`0` 强制原 unified LL/HT + w6（见 §5） |
-| `MEGAMOE_W8A8_DECODE_OPT_THRESHOLD` | 自动开启的容量阈值（默认 256） |
-| `MEGAMOE_W8A8_DECODE_INTERLEAVE` | 默认关闭。`1` 启用 V4.1 phased decode 权重交错打包，要求打包后专家位置固定（见 §5.6） |
-| `MEGAMOE_W8A8_DECODE_GROUPED` | 交错布局内默认启用。导入 DeepGEMM 前设为 `0` 可跳过局部表编码（见 §5.6） |
-| `MEGAMOE_W8A8_DECODE_COMPACT_CARRIER` | 默认关闭。`1` 启用原尺寸权重载体内的无损 6-bit FP8 打包，支持普通和交错两种布局（见 §5.5、§5.6） |
-| `DG_MEGA_DECODE_MAX_CAP` | 容量告警阈值（默认 256），**只告警不切换后端**；建议按 §5 实测设置 |
+| `MEGAMOE_W8A8_DECODE_OPT_ENABLE` | 不设置时仅在当前 HIP stream 录图且每个 rank 实际 token 数都不超过阈值时使用 phased。设为 `1` 强制 phased，`0` 强制统一 LL/HT（见 §5） |
+| `MEGAMOE_W8A8_DECODE_OPT_THRESHOLD` | 自动模式录图时的每卡 token 上限，含边界，默认 256 |
+| `MEGAMOE_W8A8_WEIGHT_INTERLEAVE` | 默认关闭。`1` 启用 V4.1 统一 kernel 和 phased decode 共用的权重交错打包，要求打包后专家位置固定（见 §5.6） |
+| `MEGAMOE_W8A8_DECODE_GROUPED` | 仅强制 phased 且使用交错布局时默认尝试局部表编码。导入 DeepGEMM 前设为 `0` 可跳过（见 §5.6） |
+| `MEGAMOE_W8A8_DECODE_COMPACT_CARRIER` | 仅强制 phased 时生效，默认关闭。`1` 启用原尺寸权重载体内的无损 6-bit FP8 打包，支持普通和交错两种布局（见 §5.5、§5.6） |
+| `DG_MEGA_DECODE_MAX_CAP` | 强制 phased 时的容量告警阈值（默认 256），**只告警不切换后端** |
 
 **D. C++ 缓冲区和 launcher 读取**
 
@@ -238,11 +241,11 @@ PYTHONPATH=. HIP_VISIBLE_DEVICES=0,1,2,3 python3 op_test/test_mega_moe_fp8.py 4 
 | `DG_MEGA_RING_MIN_TOKENS` | `1024` | 自动策略下，每 rank 容量低于此值时关闭 Ring |
 | `DG_MEGA_RING_LIGHT_MAX_TOKENS` | `16384` | 自动策略下，只对 `hidden * intermediate_hidden <= 4096 * 2048` 的 shape 生效。每 rank 容量超过此值时关闭 Ring |
 | `DG_MEGA_CFG_VERBOSE` | 未设置 | 变量存在时将运行配置输出到 stderr。性能计时前清除 |
-| `DG_MEGA_CFG_LOG` | 未设置 | `1` 将配置输出到各 rank 的文件。仓库单测统一使用 stderr，保持本变量未设置 |
+| `DG_MEGA_CFG_LOG` | 未设置 | `1` 将配置输出到各 rank 的文件。自动选路单测会开启它校验实际配置，性能计时前关闭 |
 | `DG_MEGA_DECODE_BM` | 按实际 token 数自动选择 | A/B 时可指定 `16`、`32` 或 `48` |
 | `DG_MEGA_DECODE_VARIANT` | 默认调度 | `phased` 复现 Step5 基线调度，并关闭 V4.1 的直接分发路径。仅用于 A/B |
 
-Ring 相关变量在所有 rank 分配共享缓冲区之前统一设置。C++ 还有 `DG_MEGA_HT_EXPECTED`、`DG_MEGA_HT_BM*`、`DG_MEGA_LL_LB`、`DG_MEGA_PROF` 等运行时调优开关。构建期 `DG_MEGA_BUILD_*` 控制编译实例。Decode 后端、权重打包和缓冲区的判定见 §5。
+Ring 相关变量仅控制统一专用缓冲区，在所有 rank 分配前统一设置。具备 phased 空间的缓冲区始终使用完整非 Ring 池。C++ 还有 `DG_MEGA_HT_EXPECTED`、`DG_MEGA_HT_BM*`、`DG_MEGA_LL_LB`、`DG_MEGA_PROF` 等运行时调优开关。构建期 `DG_MEGA_BUILD_*` 控制编译实例。Decode 后端、权重打包和缓冲区的判定见 §5。
 
 ### 3.5 输出与判定
 
@@ -430,23 +433,32 @@ ssh node1 'docker exec -d -e DG_MEGA_NODE_RANK=1 your_docker bash /path/to/ep32.
 | 多机 NCCL 卡在 init | 两机 `MASTER_ADDR` / `MASTER_PORT` 不一致、端口被占、或 launcher 没同时起 |
 | 显存 OOM / 挤崩他人服务 | `hy-smi` 显示 VRAM 被静态预留，等空闲再跑（见 4.1） |
 
-## 5. Decode phased 后端（PD 分离 D 端专用）
+## 5. Phased decode 与统一 kernel 自动选路
 
 ### 5.1 定位与限制
 
-decode phased 是 **LL 家族在小 token decode 场景的替代实现**：源驱动 dispatch、全 grid 相位屏障、
-3 CTA/CU、pair32 权重布局、独立量化 phase、packed scatter 与 fused completion。
-它**只替代 LL**，不替代 HT；大 token 请继续走原有 unified LL/HT 自动分档。
+phased decode 面向小批量 decode，采用源驱动 dispatch、全 grid 相位屏障、独立量化、packed scatter 与 fused completion。统一 LL/HT 保留独立的调度和量化方式。两类 kernel 可直接读取同一份未压缩 FP8 pair32 权重。
 
-> **仅支持 PD 分离部署中单独部署的 D 实例，在 D 端进程启动时决定。**
-> **PD 混合模式暂不支持**：同一实例同时承载 prefill 与 decode（或同一批请求 token 数跨越
-> LL/HT 交叉点）时不要开启，请保持 `MEGAMOE_W8A8_DECODE_OPT_ENABLE=0` 走 unified LL/HT + w6 权重。
+| 模型 | 普通 pair32 | 交错 pair32 | 已有 W6 |
+|---|---|---|---|
+| V4.1 topk6 / topk3 | 统一 LL/HT、phased | 统一 LL/HT、phased | 统一 LL/HT |
+| Step5 topk8 | 统一 LL/HT、phased | 不适用 | 统一 LL/HT |
 
-原因：后端由进程级环境变量/容量阈值决定，权重打包（`pair32` 7D vs `w6` 6D）和 `SymmBuffer` 尾部字段
-在启动时一次性确定，运行期不能按请求切换。所有 rank 必须使用**相同**的容量和 env，并使用同一份权重；
-否则 launcher 会直接 `TORCH_CHECK` 报错，不会静默产出错误结果。
+同一服务可以在同一个缓冲区上交替运行 eager 和已捕获的图。选路发生在 DeepGEMM host 侧。它只观察当前 HIP stream 的 capture 状态和本次传入的输出行数，不读取框架的 forward mode。满足条件的 prefill 图也会选择 phased。图重放沿用捕获时的 kernel，修改环境或输入内容不会重新选路。
 
-当前编译实例覆盖 **FP8、非 INT8、非 ring**；decode shape 为：
+| 启动时的 `MEGAMOE_W8A8_DECODE_OPT_ENABLE` | eager | 录图，所有 rank 均 ≤ 256 | 录图，任一 rank > 256 |
+|---|---|---|---|
+| 未设置（默认阈值） | 统一 LL/HT | phased | 统一 LL/HT |
+| `0` | 统一 LL/HT | 统一 LL/HT | 统一 LL/HT |
+| `1` | phased | phased | phased |
+
+表中假设 shape、硬件、编译实例、权重及缓冲区均支持对应后端。所有 rank 应使用相同的策略、阈值和容量，按相同顺序录图和执行。自动模式下，录图时通过 EP 组的 CPU Store 汇总各 rank 的资格。即使有空 rank，整组也使用同一种通信协议。该操作不进入图，eager 和图重放都无需这次 CPU 通信。
+
+自动和强制 phased 在支持的 shape 上分配完整非 Ring L1 池及 phased 工作区尾部。容量可大于阈值。`buf.decode` 表示具备 phased 所需空间。仅需统一路径时，在建 buffer 前设为 `0` 可节省这部分显存并保留原有 Ring 策略。
+
+**DeepGEMM 不会自动清理共享工作区。** 使用同一 buffer 时，上层须在实际执行从 phased 切回统一 LL/HT 前调用一次 `buf.clean_unified_buffer()`。首次使用、连续统一、连续 phased 和统一切到 phased 均无需调用。每个 rank 都要按相同的提交顺序处理，包括输入为零的 rank。
+
+phased decode 使用独立工作区尾部，要求非 Ring。支持下列 shape。
 
 - step5：`topk=8 / hidden=4096 / ih=1536`
 - V4.1：`topk=6 / hidden=5120 / ih=2304`
@@ -456,90 +468,130 @@ decode phased 是 **LL 家族在小 token decode 场景的替代实现**：源�
 
 其它 shape 即使 env 打开也会自动走原 unified 路径，权重仍是 w6。
 
-### 5.2 开启方式（仅 D 实例）
+### 5.2 开启方式
 
 ```bash
-# D 实例：所有 rank 在进程启动前设置，P 实例保持默认即可。
-# 不设置 MEGAMOE_W8A8_DECODE_OPT_ENABLE 时按容量自动：
-#   num_max_tokens_per_rank <= MEGAMOE_W8A8_DECODE_OPT_THRESHOLD（默认 256）则开启。
-# 如需强制关闭：
+# 所有 rank 在进程启动前使用相同设置。自动模式适合 eager prefill 与图回放 decode。
+unset MEGAMOE_W8A8_DECODE_OPT_ENABLE
+# 强制统一时使用下一行
 # export MEGAMOE_W8A8_DECODE_OPT_ENABLE=0
-# 如需强制开启（不受容量阈值限制）：
+# 强制 phased 时使用下一行，跳过 capture 和 token 阈值判断
 # export MEGAMOE_W8A8_DECODE_OPT_ENABLE=1
 export MEGAMOE_W8A8_DECODE_OPT_THRESHOLD=256   # 自动开启阈值
 export DG_MEGA_DECODE_MAX_CAP=256              # 仅告警阈值
 export DG_MEGA_DISABLE_RING=1                   # decode 要求非 ring pool
 
-# A/B 用：复现 Step5 原始调度；默认调度已是最优，不要在生产设置
+# 对照实验可用下一行复现 Step5 原始调度
 # export DG_MEGA_DECODE_VARIANT=phased
 ```
 
-公开 API 不变：`SymmBuffer` / `get_symm_buffer_for_mega_moe` /
-`transform_weights_for_mega_moe` / `fp8_mega_moe` 都没有新增后端参数。
-命中 decode 判定时，Python 侧自动改用 pair32 权重打包并在 local buffer 尾部追加
-`decode_route_buffer` 与 `decode_l1_activation_buffer`；未命中时分配量与原来逐字节相同，
-HT 部署不受影响。
+#### 5.2.1 一次打包，统一 kernel 和 phased decode 共用
 
-如果要在同一个 D 实例上切回 unified，必须设 `MEGAMOE_W8A8_DECODE_OPT_ENABLE=0` **并重新调用**
-`transform_weights_for_mega_moe` 生成 w6 权重；仅改 env 而不换权重会被 launcher 拒绝。
+对 V4.1 和 Step5 的 FP8 权重，`transform_weights_for_mega_moe` 默认生成普通 pair32，形状为 `[E,K/64,N/32,2,4,16,16]`。V4.1 可在导入 DeepGEMM 前启用交错排布 `[E,K/64,N/32,4,2,16,16]`。两种布局的 gate 和 up 保持独立，scale 沿用原始通道顺序。打包时传入原始量化矩阵及 scale，前向直接传返回值。无需在运行时解包、转换回 W6 或额外保留一份 W6。
 
-#### 5.2.1 框架层调用顺序注意（sglang-das）
+V4.1 使用普通或交错的未压缩布局时，连续且首地址按 16 字节对齐的 FP8 `[E,N,K]` 权重可一次打包到目标布局。其他视图先打包为普通 pair32，需要交错时再重排。每层、每个专家的每个输出通道需要一个 FP32 scale，打包函数会将非连续的 scale 视图转为连续存储。
 
-**权重打包发生在 SymmBuffer 之前**：
-
-1. 模型加载阶段，`process_weights_after_loading` 调用
-   `build_mega_moe_experts_weights(layer)`；
-2. 该函数内部调用 `transform_weights_for_mega_moe(...)` 决定 pair32/w6；
-3. 第一次 forward 才调用 `_get_mega_moe_symm_buffer(...)` 创建 buffer。
-
-因此自动阈值模式下，权重打包时拿不到真实的 `num_max_tokens_per_rank`。如果框架不处理，
-`transform_weights_for_mega_moe` 会按默认容量 **256** 打包：
-
-- 实际容量 `<= 256`：默认值与实际一致，可以工作；
-- 实际容量 `> 256`（例如 4096）：权重被打成 pair32，但 buffer 按真实容量自动关闭 decode，
-  会变成 “pair32 权重 + 无 decode tail”，launcher 直接报错。
-
-框架层若要保持自动阈值，必须在打包权重前把真实容量同步给 DeepGEMM，例如在
-`build_mega_moe_experts_weights()` 开头加：
-
-```python
-import deepgemm.mega as _dg_mega
-
-_dg_mega.set_megamoe_w8a8_decode_opt_max_tokens(
-    envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
-)
+```bash
+# 所有 rank 在导入 deepgemm 前设置。普通 pair32 将 INTERLEAVE 改为 0。
+export MEGAMOE_W8A8_WEIGHT_INTERLEAVE=1
+export MEGAMOE_W8A8_DECODE_GROUPED=0
+export MEGAMOE_W8A8_DECODE_COMPACT_CARRIER=0
+export DG_MEGA_DISABLE_RING=1
+unset MEGAMOE_W8A8_DECODE_OPT_ENABLE
+export MEGAMOE_W8A8_DECODE_OPT_THRESHOLD=256
 ```
 
-这样 buffer、权重打包和 launcher 会使用同一个容量。`SymmBuffer.__init__` 本身也会调用
-`set_megamoe_w8a8_decode_opt_max_tokens`，所以如果某个框架是先创建 buffer、后打包权重，就不需要额外调用。
+```python
+import torch
+import deepgemm.mega as mega
 
-如果暂时不改框架层，则只能显式设置：
+# EP8，V4.1，52 个本地专家，使用同一份权重和同一个缓冲区。
+l1, l2 = mega.transform_weights_for_mega_moe((w13, w13_sf), (w2, w2_sf))
+buf = mega.get_symm_buffer_for_mega_moe(group, 416, 4096, 6, 5120, 2304)
 
-- 容量 `> 256`：`MEGAMOE_W8A8_DECODE_OPT_ENABLE=0`，使用 w6 / unified；
-- 确认要 decode：`MEGAMOE_W8A8_DECODE_OPT_ENABLE=1`，此时不受容量阈值影响。
+def run(x, ids, scores, y):
+    mega.mega_moe_preprocess(x, ids, scores, buf, x.size(0))
+    mega.fp8_mega_moe(y, l1, l2, buf)
+
+run(x_p, ids_p, scores_p, y_p)  # eager 走统一路径
+graph = torch.cuda.CUDAGraph()
+recorded = []
+buf.set_capture_route_hook(lambda buf, phased: recorded.append(phased))
+with torch.cuda.graph(graph):
+    run(x_d, ids_d, scores_d, y_d)  # 例如各卡 32 行，录入 phased
+buf.set_capture_route_hook(None)
+graph.replay()  # 复用录图时的地址和行数
+graph.replay()  # 重放同一张单层图
+if recorded and recorded[-1]:
+    buf.clean_unified_buffer()  # 这次实际切回统一路径
+run(x_p, ids_p, scores_p, y_p)
+run(x_p, ids_p, scores_p, y_p)  # 连续统一，无需再次清理
+```
+
+- 只使用统一 LL/HT 时，设置 `MEGAMOE_W8A8_DECODE_OPT_ENABLE=0`。统一工作区无需 decode 尾部。不编译 phased kernel 也能打包并读取交错布局。
+- 用 `DG_MEGA_CFG_VERBOSE=1` 单独核对选路。统一路径显示 `-> LL` 或 `-> HT`，普通和交错布局均显示 `pair32=1`，交错另有 `decode_interleaved=1`。计时前关闭日志。不要仅通过 `decode_interleaved` 推断 kernel 家族。
+- 一个通信组可以在不同 rank 使用普通或交错的原始 FP8 pair32。W6 使用自己的回传列序，使用 W6 时请在整组保留 W6。交错布局要求专家位置固定。切换布局要从原始权重重新打包。
+- 局部表和无损 6-bit 载荷只适用于 phased decode。共享权重时按上例关闭这两个开关。单独部署 D 端时可按 §5.5 和 §5.6 启用它们。
+- 自动模式下，打包函数总是使用未压缩的 8-bit FP8 pair32，忽略 grouped 和 compact 请求。`mega.set_megamoe_w8a8_decode_opt_max_tokens(capacity)` 保留为兼容接口，调用顺序不影响打包与选路。INT8 仅在强制 phased 时使用 pair32，其余使用 W6。
+- 在可写的日志目录运行 `op_test/test_mega_moe_auto_phased.py`，分别设置 `MEGAMOE_W8A8_WEIGHT_INTERLEAVE=0` 和 `1`。检查各 rank 实际选路、阈值边界、异长和图重放。`decode_auto=1 capture=1` 表示自动模式正在录图，`capture=0` 表示 eager，`capture=-1` 表示跳过查询。
+- 回归脚本 `op_test/test_mega_moe_unified_pair32.py` 使用图回放检查统一路径与 W6 的输出、同一权重在 phased 路径与普通 pair32 的输出、空路由以及掩码后的缓冲区复用。
+
+#### 5.2.2 由上层管理 stream 和图回放
+
+`SymmBuffer.clean_unified_buffer()` 在该 buffer 所在设备的当前 stream 上异步提交专用 GPU kernel `clean_unified_buffer_kernel`。它只写本地三个工作游标、L1 到达计数和 L2 到达掩码。phased 在收尾时已复位接收计数。清理 kernel 保留这些计数、grid barrier 的轮次、token、权重、IPC 数据和跨卡信号，不调用驱动 memset，也不进行主机同步。漏掉必要清理可能造成错误结果或等待不结束。只在具有 phased 空间的共享 W8A8 buffer 上调用此接口。
+
+上层为每个 buffer 串行提交任务。切换 stream 时，先在新 stream 上调用 `current.wait_stream(previous)` 或等待上一笔结束事件，再清理和写入下一批输入。同一 buffer 不允许无依赖地并发读写。所有 EP rank 在同一阶段一起录图或一起执行 eager，并按相同顺序重放图。
+
+可用 `buf.set_capture_route_hook(hook)` 注册 `hook(buf, phased)`。自动模式录图时，全组判定完路径后、提交 kernel 前调用。传入 `None` 取消注册。强制模式、eager 和 replay 均不触发。图管理器按以下规则处理。
+
+1. 每张图或分段图的每一段分别记录该 buffer 的首个和末个路径。录制期间不修改已提交工作的路径。图内从 phased 切回统一时，调用清理接口，将这次清理直接录入图。
+2. 提交 replay 前，按实际上一笔的末路径和本图的首路径判断是否需要清理，提交后将末路径记为本图末路径。自动模式 eager 总是统一，实际 warmup 也按 eager 处理。分段之间的 eager 操作遵循同一规则。
+3. SGLang 的 HCU DeepGEMM FP8 接入在共享 buffer 创建时注册回调，在预处理前和整图或各分段 replay 前处理依赖与切换。整个服务保持选路开关不变。强制 `0` 或 `1` 的服务只执行单一路径。
+
+SGLang 需要配套接入后再启用自动模式。已接入的入口为 `FullCudaGraphBackend` 和 `BreakableCUDAGraph`。新增图执行器时，在实际 capture 的上下文内用 `with MegaMoEGraph() as plan` 包住要录制的前向，按图保存 plan，每次 `graph.replay()` 前调用对应的 `plan.prepare_replay()`。只有调用 DeepGEMM 的上层能看到这些 replay 的真实顺序。
+
+使用启动脚本时还要核对服务进程最终环境。某些独立 decode 启动分支会替未设置的开关补上 `MEGAMOE_W8A8_DECODE_OPT_ENABLE=1`，从而强制 phased。联合服务的自动选路要求最终仍未设置该变量。预热检查应同时看到 `decode_auto=1 capture=0` 的 eager HT 和 `decode_auto=1 capture=1` 的小行数 DECODE。
 
 ### 5.3 环境变量
 
 | 变量 | 默认 | 作用 |
 |---|---|---|
-| `MEGAMOE_W8A8_DECODE_OPT_ENABLE` | 按容量自动 | `0` 关闭 decode，回到 unified LL/HT + w6；`1` 强制在命中实例时使用 phased kernel；不设置时按下一行阈值自动 |
-| `MEGAMOE_W8A8_DECODE_OPT_THRESHOLD` | `256` | 自动开启的容量阈值：`num_max_tokens_per_rank <= 256` 时默认开启 |
-| `MEGAMOE_W8A8_DECODE_INTERLEAVE` | `0` | `1` 启用 V4.1 phased decode 权重交错打包。在导入 DeepGEMM 前设置，打包后固定专家位置（见 §5.6） |
-| `MEGAMOE_W8A8_DECODE_GROUPED` | `1` | 开启交错布局后，每 rank 有 1–256 个专家时尝试局部表。在导入 DeepGEMM 前设为 `0` 可跳过局部表，普通交错布局仍可使用 8-bit 或无损 6-bit |
-| `MEGAMOE_W8A8_DECODE_COMPACT_CARRIER` | `0` | FP8 phased decode 加载权重时尝试无损 6-bit 打包。使用固定专家布局时可设为 `1`，在导入 DeepGEMM 前设置 |
+| `MEGAMOE_W8A8_DECODE_OPT_ENABLE` | 自动 | `0` 强制统一 LL/HT，`1` 对支持的配置强制 phased。未设置时仅在录图期间按下列阈值选择 phased |
+| `MEGAMOE_W8A8_DECODE_OPT_THRESHOLD` | `256` | 自动模式下所有 rank 的实际行数须小于或等于该值 |
+| `MEGAMOE_W8A8_WEIGHT_INTERLEAVE` | `0` | `1` 启用 V4.1 统一 kernel 和 phased decode 共用的权重交错打包。在导入 DeepGEMM 前设置，打包后固定专家位置（见 §5.6） |
+| `MEGAMOE_W8A8_DECODE_GROUPED` | `1` | 仅强制 phased 且启用交错布局时生效。每 rank 有 1–256 个专家时尝试局部表。在导入 DeepGEMM 前设为 `0` 可跳过局部表 |
+| `MEGAMOE_W8A8_DECODE_COMPACT_CARRIER` | `0` | 仅强制 phased 时生效。固定专家布局时可在导入 DeepGEMM 前设为 `1`，加载权重时尝试无损 6-bit 打包 |
 | `DG_DECODE_PALETTE_FIXTURE` | `0` | FP8 单测专用。设为 `1` 将合成 L1/L2 权重映射到可编码值，保留符号和逐通道 scale |
-| `DG_MEGA_DISABLE_RING` | 不设时自动选路 | 运行 phased decode 时设为 `1`，使用非 Ring pool。按变量是否存在判断，恢复自动选路须清除变量 |
+| `DG_MEGA_DISABLE_RING` | 不设时自动选路 | 共享缓冲区始终使用非 Ring pool。统一专用缓冲区按原有策略选择，设置此变量会禁用 Ring |
 | `DG_MEGA_CFG_VERBOSE` | 未设置 | 输出到 stderr。交错布局同时核对 `decode_interleaved`、`decode_weight_bits`、`decode_grouped` 和 `decode_fixed32` |
-| `DG_MEGA_DECODE_MAX_CAP` | `256` | 容量告警阈值：超过时每个 rank 打一条 `[megamoe][WARNING]`，**不切换后端** |
+| `DG_MEGA_DECODE_MAX_CAP` | `256` | 强制 phased 时使用的容量告警阈值，不切换后端 |
 | `DG_MEGA_DECODE_VARIANT` | 默认调度 | `phased` 为 Step5 基线调度，并关闭 V4.1 的直接分发。仅用于 A/B |
 | `DG_MEGA_DECODE_BM` | 按实际 token 数自动选择 | A/B 时可指定 `16`、`32` 或 `48`。直接分发要求 BM16 |
 | `DG_MEGA_BUILD_DECODE` | `1` | 编译期开关；`0` / `DG_MEGA_SKIP_DECODE=1` 不编入 decode 实例 |
 
-`DG_MEGA_DECODE_MAX_CAP` 不参与后端选择：权重和 buffer 是按 env + 容量阈值 + shape 决定的，
-若运行期因容量自动回退到 unified，就会用 pair32 权重喂 w6 kernel，属于静默错结果。
-因此容量超限只告警，真正改变后端的是 `MEGAMOE_W8A8_DECODE_OPT_ENABLE` / 阈值。
+`MEGAMOE_W8A8_DECODE_OPT_ENABLE` 的显式值优先于录图状态和阈值。未设置或为空时采用自动模式。阈值为非负整数，负值或无效字符串回到默认值 256。`DG_MEGA_DECODE_MAX_CAP` 只控制告警。旧布局变量 `MEGAMOE_W8A8_DECODE_INTERLEAVE` 仍可用，设置了新变量 `MEGAMOE_W8A8_WEIGHT_INTERLEAVE` 时始终以新变量为准，包括显式设为 `0`。
 
-### 5.4 原权重布局的实测性能与容量建议
+### 5.4 未压缩 FP8 pair32 的 phased 调度
+
+自提交 `9717814` 起，V4.1 EPLB、EP8、TopK6、416 个专家、64 CU 时，普通和交错布局均可使用以下调度。使用 §5.2.1 的共享权重配置即可。两层权重始终为 8-bit FP8，每层只打包一次。LL/HT 和 phased 之间的选路条件保持不变。
+
+下表适用于默认调度且未指定 `DG_MEGA_DECODE_BM` 的 phased 调用。容量和实际行数均按每个 rank 计算。
+
+| 实际行数 | 容量 | BM | G1 / G2 列数 | 线程块数 | 分发方式 |
+| ---: | ---: | ---: | ---: | ---: | --- |
+| 0～32 | 32 或 4096 | 16 | 256 / 256 | 普通 64，交错 60 | 直接分发，`decode_fixed32=1` |
+| 128～256 | 4096 | 64 | 128 / 128 | 192 | 拉取，`decode_bm64_push=0` |
+| 128～256 | 128～256 | 64 | 128 / 128 | 320 | 按槽位发送，`decode_bm64_push=1` |
+
+BM16 使用每线程块 8 个 wave 和三级预取。BM64 使用 4 个 wave，优先调度较长的专家任务，按 16、32、48、64 行处理有效片段，并提前读取下一项 G2 任务。49～64 行的激活分成两段 K64，共用一份 K128 权重。单个专家超过固定槽位时，按实际接收行数重新排布。容量决定跨卡通信协议，因此同一轮的不同 rank 可以使用不同 BM，也允许部分 rank 实际行数为零。
+
+自动模式下，每个 rank 都要在录图，而且整组的最大实际行数须满足阈值。可在预热时核对 `decode_auto=1`、`capture=1`、`decode_weight_bits=8`、`decode_grouped=0` 和 `decode_grid`。预热后关闭配置日志再计时。显式设置 `DG_MEGA_DECODE_BM=16` 或 `48` 可在相同权重上回到原分块进行对照。
+
+2026-12-24 在 S7 的 8 张原生 64 CU 卡上，按上述自动模式和 4096 容量，用 V4.1 第 9 层真实权重对照同布局旧包。均衡 32 行时，普通和交错布局的时延分别下降 2.57% 和 0.55%。均衡 192 行时分别下降 13.27% 和 9.81%，偏斜 192 行时分别下降 24.78% 和 12.79%。详见[单测与回放验证](log/rawph_final_1224_0305/unit_summary.md)和[设备代码核对](log/rawph_final_1224_0305/binary_finb.json)。
+
+同机 16K 模型验收采用并发 8、输入 16,384、输出 256。普通和交错的 TPOT 分别降低 1.36% 和 0.23%，TTFT 分别降低 0.11% 和增加 0.13%。此模型录入的解码图最大为每卡 32 行，192 行的收益仅见于单测。完整 HumanEval 精度分别为 96.95% 和 95.73%，GSM8K 分别为 97.19% 和 96.89%，均超过 95%。验收 wheel 的设备代码比对确认新增 8 个未压缩 TopK6 实例，242 个原有实例与旧包的指令和资源元数据一致。[终版验收与 wheel 信息](log/rawph_final_1224_0305/summary.md) · [逐轮模型数据](log/rawph_final_1224_0305/model_summary.md) · [提交与 wheel 对应关系](log/rawph_final_1224_0305/commit.json)。
+
+#### 5.4.1 早期版本的历史对照
 
 以下数据为交错布局引入前的默认 HT 与强制 decode 对比。交错布局的使用方式见 §5.6。
 
@@ -552,10 +604,7 @@ s7（8 rank × 64CU，`dev_llbn512_1126`，2 轮，取每 rank median 的中位�
 | V4.1 topk6 | 128 | 1.1956 | **1.1413** | **−4.5%** |
 | V4.1 topk6 | 256 | **1.2380** | 1.8943 | **+53.0%** |
 
-128 token 时 decode 仍有收益；**256 token 已明显退化**。当前自动阈值仍按用户要求默认 **256**，
-因此 256 会被默认选中。生产上若以 256 为主，应把
-`MEGAMOE_W8A8_DECODE_OPT_THRESHOLD` 降到 **128**，或设
-`MEGAMOE_W8A8_DECODE_OPT_ENABLE=0` 换回 w6 权重。
+上述版本在 256 token 时比当时的 HT 慢。当前 V4.1 EPLB 已引入 BM64，调整默认阈值 **256** 前应使用实际服务的容量和权重布局复测。
 完整数据与日志见 `megamoe/perf_history.md`、`megamoe/decode_phased_migration_plan.md` §11。
 
 ### 5.5 FP8 权重的无损 6-bit 打包
@@ -580,7 +629,7 @@ s7（8 rank × 64CU，`dev_llbn512_1126`，2 轮，取每 rank median 的中位�
 ```bash
 for hot_mult in 0 2; do
   DG_HOT_MULT="$hot_mult" DG_TEST_SHAPE=5120,2304,6,416 \
-    MEGAMOE_W8A8_DECODE_INTERLEAVE=0 \
+    MEGAMOE_W8A8_WEIGHT_INTERLEAVE=0 \
     DG_DECODE_PALETTE_FIXTURE=1 MEGAMOE_W8A8_DECODE_COMPACT_CARRIER=1 \
     MEGAMOE_W8A8_DECODE_OPT_ENABLE=1 DG_MEGA_DISABLE_RING=1 \
     BENCH_FUSED_CUDAGRAPH=1 DG_MEGA_CFG_VERBOSE=1 \
@@ -593,20 +642,22 @@ done
 
 ### 5.6 V4.1 decode 权重交错布局
 
-`MEGAMOE_W8A8_DECODE_INTERLEAVE=1` 在加载时启用跨专家的 FP8 权重交错打包，默认关闭。适用于 V4.1 phased decode（`hidden=5120 / ih=2304`，topk6 或 topk3）。总专家数须能被 EP 大小整除，每个 rank 可有 1–256 个专家，支持奇数。SGLang 可沿用原有接口和调用顺序。
+`MEGAMOE_W8A8_WEIGHT_INTERLEAVE=1` 在加载时启用跨专家的 FP8 权重交错打包，默认关闭。适用于 V4.1 统一 kernel 和 phased decode（`hidden=5120 / ih=2304`，topk6 或 topk3）。总专家数须能被 EP 大小整除，每个 rank 可有 1–256 个专家，支持奇数。SGLang 可沿用原有接口和调用顺序。
+
+`MEGAMOE_W8A8_DECODE_INTERLEAVE` 仍可作为旧名使用。两者都设置时以新变量为准。
 
 EP8 的 topk6/e416 和 topk3/e160 保留编译期特化。其他专家数由内核读取运行时配置。例如从 topk6/e416 改为 topk6/e408 时，框架按每 rank 51 个专家重新分配缓冲区并从原始权重重新打包。包含通用实例的 wheel 无需重编。
 
-使用默认调度时，EP8、每 rank 至多 64 个专家、缓冲区容量为 32 或 4096、当前 rank 实际 token 数至多 32 且命中 BM16，即可走直接分发，日志显示 `decode_fixed32=1`。其他支持的配置继续使用交错权重。64 CU 下，命中编译期 EPLB 拓扑、直接分发与局部表编码时，可重叠 G1、量化和 G2。两层 GEMM 自动流水读取并解码局部表权重。
+phased decode 使用默认调度时，EP8、每 rank 至多 64 个专家、缓冲区容量为 32 或 4096、当前 rank 实际 token 数至多 32 且命中 BM16，即可走直接分发，日志显示 `decode_fixed32=1`。其他支持的配置继续使用交错权重。64 CU 下，命中编译期 EPLB 拓扑、直接分发与局部表编码时，可重叠 G1、量化和 G2。两层 GEMM 自动流水读取并解码局部表权重。
 
-BM 分档按实际 token 数决定。原生 64 CU、EP8 的 topk3/e160 交错路径从 80 token 起选 BM32，topk6/e384 和 topk3/e128 从 95 token 起选 BM32。其余 V4.1 配置从 96 token 起选 BM32。达到 128 token 时选 BM48。
+BM 分档按实际 token 数决定。原生 64 CU、EP8 的 topk3/e160 交错路径从 80 token 起选 BM32，topk6/e384 和 topk3/e128 从 95 token 起选 BM32。其余 V4.1 配置从 96 token 起选 BM32。达到 128 token 时进入 BM48 分支，符合 §5.4 的未压缩布局或支持对应网格的局部表布局会自动使用 BM64。
 
 在 decode 服务启动前为所有 rank 设置以下变量。已启用 phased decode 的服务可沿用原有后端配置。这里显式启用 phased decode，预分配容量为 4096 时也能用于小批量 decode。
 
 ```bash
 export MEGAMOE_W8A8_DECODE_OPT_ENABLE=1
 export DG_MEGA_DISABLE_RING=1
-export MEGAMOE_W8A8_DECODE_INTERLEAVE=1
+export MEGAMOE_W8A8_WEIGHT_INTERLEAVE=1
 
 # 使用 8-bit 权重接口，默认尝试局部表
 unset MEGAMOE_W8A8_DECODE_COMPACT_CARRIER MEGAMOE_W8A8_DECODE_GROUPED
@@ -619,7 +670,7 @@ unset MEGAMOE_W8A8_DECODE_COMPACT_CARRIER MEGAMOE_W8A8_DECODE_GROUPED
 - 所有 rank 在导入 DeepGEMM 前设置相同的开关，使用同一版本的 DeepGEMM 扩展和相同的共享缓冲区容量。各 rank 的实际 token 数可以不同。
 - 允许无损 6-bit 打包时，须 L1/L2 都通过 6-bit 码表检查才会使用 6-bit 接口。任一矩阵未通过时，两者一起回退到 8-bit 接口。若两者都能使用局部表，回退后仍保留局部表编码。常驻权重分配仍为原大小。
 - 运行时可改变 token 路由。打包后必须固定专家位置，不能单独迁移、替换或切片专家权重。若重新分配专家，须从原始权重按新位置整体重新打包。框架可继续使用完整存储的连续别名。
-- 如需恢复原权重布局，清除 `MEGAMOE_W8A8_DECODE_INTERLEAVE`，重启所有 rank 并从原始权重重新加载。仅修改已启动进程的环境变量无法切换布局。
+- 如需恢复原权重布局，设置 `MEGAMOE_W8A8_WEIGHT_INTERLEAVE=0`，重启所有 rank 并从原始权重重新加载。仅修改已启动进程的环境变量无法切换布局。
 - 启动验证时可设 `DG_MEGA_CFG_VERBOSE=1`，在 stderr 核对 `-> DECODE`、`decode_interleaved=1`、`decode_weight_bits=8` 或 `6` 和 `decode_grouped`。性能测试前清除该变量。
 
 #### 局部表和实际权重读取量
