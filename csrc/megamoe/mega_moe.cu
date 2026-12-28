@@ -971,7 +971,7 @@ static void fp8_mega_moe_launch(
     int64_t tokens_all_ranks = -1,
     bool decode_buffer = false,
     bool clamp_after_silu = false,
-    pybind11::handle capture_vote = {}) {
+    bool force_decode_phased = false) {
     init_dbug_level_from_env();
     TORCH_CHECK(y.is_cuda() && l1_weights.is_cuda() && l2_weights.is_cuda(),
                 "Tensors must be CUDA");
@@ -1258,9 +1258,9 @@ static void fp8_mega_moe_launch(
 
     // Runtime CU detection (shared). Family-scoped opt-outs:
     // DG_MEGA_HT_72CU / DG_MEGA_LL_72CU, both default enabled.
-    const bool cu72_enabled = use_ht
+    const bool cu72_enabled = force_decode_phased || (use_ht
         ? (!std::getenv("DG_MEGA_HT_72CU") || std::atoi(std::getenv("DG_MEGA_HT_72CU")) != 0)
-        : (!std::getenv("DG_MEGA_LL_72CU") || std::atoi(std::getenv("DG_MEGA_LL_72CU")) != 0);
+        : (!std::getenv("DG_MEGA_LL_72CU") || std::atoi(std::getenv("DG_MEGA_LL_72CU")) != 0));
     if (!cu72_enabled) num_sms = 64;
     if (num_sms != 64 && num_sms != 72) {
         TORCH_CHECK(false, "Unsupported CU count: ", num_sms,
@@ -1274,34 +1274,20 @@ static void fp8_mega_moe_launch(
     // The phased backend needs its own workspace tail. Uncompressed FP8
     // pair32 also works with a unified-only buffer, including in ring mode.
     //
-    // Explicit settings bypass both the stream query and the token cutoff.
-    // In auto mode the decision is recorded in the graph, never on replay.
-    const char* decode_env = std::getenv("MEGAMOE_W8A8_DECODE_OPT_ENABLE");
-    const bool auto_decode = !decode_env || !*decode_env;
-    bool decode_requested = !auto_decode && std::strcmp(decode_env, "1") == 0;
-    bool capturing = false;
+    // EP peers must agree on one protocol, including empty ranks. Use the
+    // common capacity for automatic dispatch, never rank-local rows or stream state.
+    const char* decode_env = force_decode_phased ? nullptr : std::getenv("MEGAMOE_W8A8_DECODE_OPT_ENABLE");
+    const bool auto_decode = !force_decode_phased && (!decode_env || !*decode_env);
+    bool decode_requested = force_decode_phased || (decode_env && std::strcmp(decode_env, "1") == 0);
     if (auto_decode && decode_buffer) {
-        hipStreamCaptureStatus status;
-        DG_HIP_CHECK(hipStreamIsCapturing(stream, &status));
-        capturing = status == hipStreamCaptureStatusActive;
-        if (capturing) {
-            int64_t threshold = 256;
-            if (const char* value = std::getenv("MEGAMOE_W8A8_DECODE_OPT_THRESHOLD")) {
-                char* end = nullptr;
-                const auto parsed = std::strtoll(value, &end, 10);
-                if (end != value && *end == '\0' && parsed >= 0) threshold = parsed;
-            }
-            // The two dispatch protocols cannot be mixed within a collective.
-            // Vote even on ranks above threshold or with no local tokens.
-            decode_requested = num_tokens <= threshold && pair32_weights &&
-                               !is_int8 && !palette_l1 && !grouped;
-            if (capture_vote && !capture_vote.is_none()) {
-                pybind11::gil_scoped_acquire gil;
-                decode_requested = capture_vote(decode_requested).cast<bool>();
-            } else {
-                TORCH_CHECK(num_ranks == 1, "Automatic phased capture requires a SymmBuffer rank vote");
-            }
+        int64_t threshold = 256;
+        if (const char* value = std::getenv("MEGAMOE_W8A8_DECODE_OPT_THRESHOLD")) {
+            char* end = nullptr;
+            const auto parsed = std::strtoll(value, &end, 10);
+            if (end != value && *end == '\0' && parsed >= 0) threshold = parsed;
         }
+        decode_requested = num_max_tokens_per_rank <= threshold &&
+                           !is_int8 && !palette_l1 && !grouped;
     }
     // BM32 wins clearly at 96/128 and is neutral at 64; keep BM16 at the
     // low-token end where the extra 16 rows only add staging/register pressure.
@@ -1316,7 +1302,7 @@ static void fp8_mega_moe_launch(
     // DG_MEGA_DECODE_BM=16/32/48 remains an explicit override for A/B.
     // Select the BM48 family from 128 tokens. Within that family, eligible
     // packet grids use BM64 automatically. Explicit BM48 keeps the 8-wave grid.
-    const char* decode_bm_env = std::getenv("DG_MEGA_DECODE_BM");
+    const char* decode_bm_env = force_decode_phased ? nullptr : std::getenv("DG_MEGA_DECODE_BM");
     uint32_t decode_bm32_min_tokens = 96;
     if (num_topk == 8 && hidden == 4096 && intermediate_hidden == 1536) {
         decode_bm32_min_tokens = 64;
@@ -1345,7 +1331,7 @@ static void fp8_mega_moe_launch(
         }
         return tokens >= decode_bm32_min_tokens ? 32 : 16;
     }();
-    const char* decode_variant = std::getenv("DG_MEGA_DECODE_VARIANT");
+    const char* decode_variant = force_decode_phased ? nullptr : std::getenv("DG_MEGA_DECODE_VARIANT");
     const bool packed_decode = !decode_variant || std::strcmp(decode_variant, "phased") != 0;
     // Only the uncompressed EPLB grids change. Explicit BM overrides,
     // other topologies and larger forced batches retain their old kernels.
@@ -1393,6 +1379,9 @@ static void fp8_mega_moe_launch(
         num_ranks > 0 && num_experts_per_rank > 0 &&
         num_ranks <= kWarpSize && num_experts_per_rank <= kMaxExpertsPerRank &&
         decode_shape_ok && pair32_weights && decode_buffer;
+    TORCH_CHECK(!force_decode_phased || use_decode_phased,
+                "use_decode_phased=True requires a supported W8A8 shape and topology, "
+                "pair32 weights and phased workspace");
     TORCH_CHECK(!clamp_after_silu || (use_decode_phased && !is_int8 &&
                 num_topk == 8 && hidden == 4096 && intermediate_hidden == 1536),
                 "clamp_after_silu requires W8A8 FP8 pair32 decode with (topk, hidden, ih) = (8, 4096, 1536)");
@@ -1438,7 +1427,7 @@ static void fp8_mega_moe_launch(
                " pair32=" + (pair32_weights ? "on" : "off") +
                " int8=" + (is_int8 ? "on" : "off") + "]";
     };
-    if (use_decode_phased && !auto_decode &&
+    if (use_decode_phased && !auto_decode && !force_decode_phased &&
         static_cast<int64_t>(num_max_tokens_per_rank) > decode_max_cap) {
         static bool cap_warned = false;
         if (!cap_warned) {
@@ -1592,14 +1581,14 @@ static void fp8_mega_moe_launch(
     const float bm64_max_expected = std::getenv("DG_MEGA_HT_BM64_MAX")
         ? std::atof(std::getenv("DG_MEGA_HT_BM64_MAX"))
         : bm64_max_expected_default;
-    int block_m_ht = std::getenv("DG_MEGA_HT_BM")
+    int block_m_ht = !use_decode_phased && std::getenv("DG_MEGA_HT_BM")
         ? std::atoi(std::getenv("DG_MEGA_HT_BM"))
         : (expected_tokens_per_expert <= bm64_max_expected ? 64 : 128);
     // Empty-sender ranks forced to HT (ht_on_empty) may still receive a
     // heavy routed load for their local experts.  DG_MEGA_HT_BM_EMPTY
     // overrides the HT tile for exactly those ranks; non-empty ranks keep
     // the normal expected-based selection.
-    if (num_tokens == 0 && std::getenv("DG_MEGA_HT_BM_EMPTY"))
+    if (!use_decode_phased && num_tokens == 0 && std::getenv("DG_MEGA_HT_BM_EMPTY"))
         block_m_ht = std::atoi(std::getenv("DG_MEGA_HT_BM_EMPTY"));
     // The 768-column L1 tile is preferred wherever it covers the full
     // intermediate width. Widen L2 on the tuned split-tail geometry.
@@ -1729,7 +1718,7 @@ static void fp8_mega_moe_launch(
 #if !defined(DG_MEGA_SKIP_LL)
     // LL GEMM tile (env DG_MEGA_BLOCK_M=16|32|48):
     //   <= 12 tokens/expert -> BM16; 8-rank & >128 -> BM48; else BM32.
-    const int block_m_tile = std::getenv("DG_MEGA_BLOCK_M")
+    const int block_m_tile = !use_decode_phased && std::getenv("DG_MEGA_BLOCK_M")
         ? std::atoi(std::getenv("DG_MEGA_BLOCK_M"))
         : (expected_tokens_per_expert <= 12.0f) ? 16 :
           (num_ranks >= 8 && expected_tokens_per_expert > 128.0f) ? 48 :
@@ -1746,7 +1735,7 @@ static void fp8_mega_moe_launch(
     const int ll_lb = std::getenv("DG_MEGA_LL_LB")
         ? std::atoi(std::getenv("DG_MEGA_LL_LB")) : 768;
     // Math warps for the split kernel (default 8, env DG_MEGA_SPLIT_NMATH).
-    const int n_math = std::getenv("DG_MEGA_SPLIT_NMATH") ?
+    const int n_math = !use_decode_phased && std::getenv("DG_MEGA_SPLIT_NMATH") ?
         std::atoi(std::getenv("DG_MEGA_SPLIT_NMATH")) : 8;
     TORCH_CHECK(256 % (n_math * 16) == 0,
                 "BLOCK_N/(n_math*16) must be integer, got 256/", n_math * 16,
@@ -1842,7 +1831,7 @@ static void fp8_mega_moe_launch(
                 "fp8_return=%d specialized_fast_math=%d row_int8_opt=%d packed_return=%s "
                 "decode_weight_bits=%d decode_interleaved=%d decode_g1_bn=%d decode_g2_bn=%d "
                 "decode_grid=%d decode_fixed32=%d decode_grouped=%d decode_bm64_push=%d pair32=%d ring=%d striped=%d "
-                "decode_auto=%d capture=%d\n",
+                "decode_auto=%d use_decode_phased=%d\n",
                 rank_idx, num_ranks, static_cast<long long>(num_tokens),
                 static_cast<long long>(num_max_tokens_per_rank),
                 static_cast<long long>(tokens_all_ranks),
@@ -1873,7 +1862,7 @@ static void fp8_mega_moe_launch(
                 static_cast<int>(grouped),
                 static_cast<int>(use_decode_phased && large_decode_grid && packet_dispatch),
                 static_cast<int>(pair32_weights), static_cast<int>(use_ring_buffer), static_cast<int>(striped),
-                static_cast<int>(auto_decode), auto_decode && decode_buffer ? static_cast<int>(capturing) : -1);
+                static_cast<int>(auto_decode), static_cast<int>(force_decode_phased));
 
         // ---- Send-side routing stats (env DG_MEGA_CFG_RECV_STATS=1) ---------
         // One line per launch: how many routed rows this rank SENDS to every
@@ -2761,7 +2750,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           pybind11::arg("tokens_all_ranks") = -1,
           pybind11::arg("decode_buffer") = false,
           pybind11::arg("clamp_after_silu") = false,
-          pybind11::arg("capture_vote") = pybind11::none(),
+          pybind11::arg("use_decode_phased") = false,
           pybind11::call_guard<pybind11::gil_scoped_release>());
 #endif
 

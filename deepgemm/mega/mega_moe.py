@@ -21,7 +21,7 @@ import weakref
 import torch
 import torch.distributed as dist
 from types import SimpleNamespace
-from typing import Callable, Optional, Tuple
+from typing import Optional, Tuple
 
 try:
     import deepgemm.mega._C as _C
@@ -122,14 +122,14 @@ def _require_fabric_support() -> None:
 # Decode (phased) backend selection.
 #
 # For supported FP8 shapes, LL, HT and phased decode share raw pair32
-# weights. Buffer construction reserves storage. The current HIP stream and
-# the actual number of rows select the kernel when recording a graph.
+# weights. A per-call use_decode_phased=True takes priority over automatic
+# selection and the environment, both in eager execution and in graphs.
 #
 #   MEGAMOE_W8A8_DECODE_OPT_ENABLE=1    request phased decode where compiled
-#   MEGAMOE_W8A8_DECODE_OPT_ENABLE=0    force the unified LL/HT flow
+#   MEGAMOE_W8A8_DECODE_OPT_ENABLE=0    default to the unified LL/HT flow
 #   MEGAMOE_W8A8_DECODE_OPT_ENABLE unset
-#                              auto: phased during capture if every rank's
-#                              actual token count is within the threshold
+#                              auto: phased if the shared per-rank buffer
+#                              capacity is within the threshold
 #   MEGAMOE_W8A8_DECODE_OPT_THRESHOLD
 #                              inclusive tokens/rank threshold (default 256)
 #   DG_MEGA_DECODE_MAX_CAP     advisory warning bound (default 256).  Larger
@@ -166,13 +166,13 @@ _DECODE_COMPACT_CARRIER = os.getenv("MEGAMOE_W8A8_DECODE_COMPACT_CARRIER") == "1
 def set_megamoe_w8a8_decode_opt_max_tokens(num_max_tokens_per_rank: Optional[int]) -> None:
     """Compatibility hook for loaders that supply capacity before packing.
 
-    Automatic dispatch shares raw pair32 and uses the captured row count.
-    An allocation hint no longer changes weight encoding or dispatch.
+    Automatic dispatch shares raw pair32 and uses the buffer capacity at
+    launch. An allocation hint does not change weight encoding or dispatch.
     """
 
 
 def decode_phased_threshold() -> int:
-    """Inclusive per-rank token limit for automatic phased graph capture."""
+    """Inclusive per-rank buffer capacity limit for automatic phased decode."""
     try:
         threshold = int(os.environ.get(
             "MEGAMOE_W8A8_DECODE_OPT_THRESHOLD",
@@ -185,6 +185,8 @@ def decode_phased_threshold() -> int:
 
 def decode_phased_build_enabled(
     num_max_tokens_per_rank: Optional[int] = None,
+    *,
+    use_decode_phased: bool = False,
 ) -> bool:
     """Whether a buffer can reserve phased workspace in this build.
 
@@ -193,7 +195,7 @@ def decode_phased_build_enabled(
     """
     if not _C.get_mega_moe_hip_build_config().get("decode_phased", True):
         return False
-    return os.getenv("MEGAMOE_W8A8_DECODE_OPT_ENABLE", "") in ("", "1")
+    return use_decode_phased or os.getenv("MEGAMOE_W8A8_DECODE_OPT_ENABLE", "") in ("", "1")
 
 
 def decode_phased_max_cap() -> int:
@@ -211,9 +213,11 @@ def decode_enabled_for_config(
     hidden: int,
     intermediate_hidden: int,
     num_ranks: int,
+    *,
+    use_decode_phased: bool = False,
 ) -> bool:
     """Whether this shape and topology can use a phased-capable buffer."""
-    if not decode_phased_build_enabled(num_max_tokens_per_rank):
+    if not decode_phased_build_enabled(num_max_tokens_per_rank, use_decode_phased=use_decode_phased):
         return False
     if num_ranks <= 0 or num_experts % num_ranks != 0:
         return False
@@ -242,7 +246,7 @@ def _warn_decode_capacity(num_max_tokens_per_rank: int) -> None:
         f"DG_MEGA_DECODE_MAX_CAP={max_cap}: the decode phased kernel is tuned "
         f"for small token counts, so throughput may be lower than the unified "
         f"path at this capacity (set MEGAMOE_W8A8_DECODE_OPT_ENABLE=0 to use the "
-        f"unified LL/HT flow, lower MEGAMOE_W8A8_DECODE_OPT_THRESHOLD, or raise "
+        f"unified LL/HT flow or raise "
         f"DG_MEGA_DECODE_MAX_CAP to silence this warning).",
         flush=True,
     )
@@ -552,14 +556,18 @@ class SymmBuffer:
 
         # A shared buffer has one full L1 pool and a phased-only tail.
         # self.decode describes its layout, independent of the next launch.
-        self.decode = mode == "w8a8" and decode_enabled_for_config(
+        phased_capable = mode == "w8a8" and decode_enabled_for_config(
             num_experts=num_experts,
             num_max_tokens_per_rank=num_max_tokens_per_rank,
             num_topk=num_topk,
             hidden=hidden,
             intermediate_hidden=intermediate_hidden,
             num_ranks=group.size(),
+            use_decode_phased=True,
         )
+        self.decode = phased_capable and decode_phased_build_enabled()
+        self._phased_layout = None
+        self._phased_local = None
         if self.decode and os.getenv("MEGAMOE_W8A8_DECODE_OPT_ENABLE") == "1":
             _warn_decode_capacity(num_max_tokens_per_rank)
 
@@ -584,7 +592,7 @@ class SymmBuffer:
                 intermediate_hidden,
             )
         else:
-            ipc_bytes, local_bytes, slice_fn = _C.get_symm_buffer_size_for_mega_moe(
+            layout_args = (
                 group.size(),
                 num_experts,
                 num_max_tokens_per_rank,
@@ -593,8 +601,14 @@ class SymmBuffer:
                 intermediate_hidden,
                 use_fp8_dispatch,
                 activation,
-                self.decode,
             )
+            ipc_bytes, local_bytes, slice_fn = _C.get_symm_buffer_size_for_mega_moe(*layout_args, self.decode)
+            if phased_capable and not self.decode:
+                # An explicit override can arrive after a unified-only buffer
+                # was created. Peer mappings cannot grow, so reserve packet
+                # slots now and defer the private non-ring pool until needed.
+                ipc_bytes, size, views = _C.get_symm_buffer_size_for_mega_moe(*layout_args, True)
+                self._phased_layout = (size, views)
 
         print(f"[rank {group.rank()}] SymmBuffer {peer_memory_mode}: "
               f"{ipc_bytes / 1024 / 1024:.2f} MB "
@@ -621,14 +635,7 @@ class SymmBuffer:
 
         # 3. All-gather handles across ALL ranks, including the other nodes
         handles = [None] * group.size()
-        # Exchange a per-buffer namespace with the existing handle collective.
-        # This keeps independently captured buffers in the same EP group apart.
-        tag = os.urandom(12).hex() if group.rank() == 0 else None
-        dist.all_gather_object(handles, (local_handle, tag), group)
-        self._capture_prefix = "megamoe/" + handles[0][1]
-        self._capture_round = 0
-        self._capture_route_hook = None
-        handles = [handle for handle, _ in handles]
+        dist.all_gather_object(handles, local_handle, group)
         buffer_ptrs = open_handles(handles, group.rank())
         buffer_ptrs[group.rank()] = buffer_ptr
 
@@ -719,39 +726,19 @@ class SymmBuffer:
         _C._clean_unified_buffer(self.local_buffer, self.group.size(), self.num_experts,
                                  self.num_max_tokens_per_rank, self.num_topk)
 
-    def set_capture_route_hook(self, hook: Optional[Callable[["SymmBuffer", bool], None]]) -> None:
-        """Observe (buffer, phased) before each automatic graph launch is recorded.
-
-        The hook is never called on replay, eager launches or forced routes.
-        This optional diagnostic hook has no role in buffer reuse or route
-        selection. Pass None to unregister.
-        """
-        self._capture_route_hook = hook
-
-    def _capture_vote(self, eligible: bool) -> bool:
-        phased = eligible if self.group.size() == 1 else self._all_ranks_eligible(eligible)
-        if self._capture_route_hook is not None:
-            self._capture_route_hook(self, phased)
-        return phased
-
-    def _all_ranks_eligible(self, eligible: bool) -> bool:
-        """Choose one dispatch protocol across EP ranks at graph record time.
-
-        Use the process group's CPU store. A GPU collective or a device-to-host
-        read here would become part of the graph or invalidate capture.
-        """
-        group = self.group
-        store = (group.get_group_store() if hasattr(group, "get_group_store")
-                 else dist.distributed_c10d._get_process_group_store(group))
-        self._capture_round += 1
-        prefix = f"{self._capture_prefix}/{self._capture_round}"
-        keys = [f"{prefix}/{rank}" for rank in range(group.size())]
-        store.set(keys[group.rank()], "1" if eligible else "0")
-        votes = store.multi_get(keys)
-        # Once all ranks have entered this round, the previous round is done.
-        if self._capture_round > 1:
-            store.delete_key(f"{self._capture_prefix}/{self._capture_round - 1}/{group.rank()}")
-        return all(value == b"1" for value in votes)
+    def _phased_override_buffer(self, rows: int) -> torch.Tensor:
+        """Handle a per-call override on a buffer built with global decode off."""
+        if self._phased_layout is None:
+            raise ValueError("use_decode_phased=True requires a phased-capable W8A8 build and shape")
+        if self._phased_local is None:
+            size, views = self._phased_layout
+            local = self.local_buffer.new_zeros((size,))
+            self._phased_local = local, views(self.buffer, local)[3]
+        local, topk_weights = self._phased_local
+        # x, scales and indices live in the same IPC storage. Only topk
+        # weights reside at a layout-dependent offset in the local pool.
+        topk_weights[:rows].copy_(self.topk_weights[:rows])
+        return local
 
     def destroy(self):
         mls = getattr(self, "_w4a8_mls", None)
@@ -795,6 +782,7 @@ class SymmBuffer:
         self.handle = None
         self.buffer = None
         self.local_buffer = None
+        self._phased_local = None
         self.group = None
 
     def __del__(self):
@@ -1752,6 +1740,7 @@ def fp8_mega_moe(
     tokens_all_ranks: int = -1,
     mode: str = "w8a8",
     clamp_after_silu: bool = False,
+    use_decode_phased: bool = False,
 ):
     """Launch fused FP8/INT8 MegaMoE (unified LL/HT entry).
 
@@ -1785,6 +1774,9 @@ def fp8_mega_moe(
                        Gate is upper-clamped; up is clamped symmetrically.
       clamp_after_silu: Apply the gate limit after SiLU instead of before it.
                         Supported for W8A8 FP8 pair32 decode (8, 4096, 1536).
+      use_decode_phased: Force phased W8A8 on all EP ranks for this call.
+                        False keeps environment and buffer-capacity selection.
+                        Graph capture never changes the selected backend.
       fast_math:       use fast math (expf, fast_rcp), including the
                        specialized SwiGLU path on compatible HT tiles
       is_int8:         if True, use W8A8-INT8 (int8 MMA + int8 quant);
@@ -1803,6 +1795,8 @@ def fp8_mega_moe(
                        rounding, input clamp and ``fast_math`` selection as
                        the W8A8 SwiGLU helper.
     """
+    if use_decode_phased and mode != "w8a8":
+        raise ValueError("use_decode_phased=True requires W8A8 pair32 weights")
     if clamp_after_silu and mode != "w8a8":
         raise ValueError("clamp_after_silu requires W8A8 FP8 pair32 decode")
     if mode == "w4a8":
@@ -1837,10 +1831,17 @@ def fp8_mega_moe(
         "weight scales required: pass (w, sf) tuples or *_sf kwargs"
     decode_buffer = bool(getattr(sym_buffer, "decode", False))
     pair32_weights = l1_weights.dim() == l2_weights.dim() == 7
-    if not pair32_weights and decode_buffer and os.getenv("MEGAMOE_W8A8_DECODE_OPT_ENABLE") == "1":
+    local_buffer = sym_buffer.local_buffer
+    if use_decode_phased:
+        if not pair32_weights:
+            raise ValueError("use_decode_phased=True requires pair32 weights")
+        if not decode_buffer:
+            local_buffer = sym_buffer._phased_override_buffer(y.size(0))
+            decode_buffer = True
+    elif not pair32_weights and decode_buffer and os.getenv("MEGAMOE_W8A8_DECODE_OPT_ENABLE") == "1":
         print("[megamoe] decode SymmBuffer with W6 weights uses unified LL/HT. "
               "Use transform_weights_for_mega_moe for pair32.", flush=True)
-    if tokens_all_ranks < 0 and _MEGA_CFG_ALLGATHER:
+    if not use_decode_phased and tokens_all_ranks < 0 and _MEGA_CFG_ALLGATHER:
         tokens_all_ranks = _gather_tokens_all_ranks(
             sym_buffer, y.size(0))
     if _MEGA_TOPK_STATS_DIR:
@@ -1857,7 +1858,7 @@ def fp8_mega_moe(
         l1_weights_sf,
         l2_weights_sf,
         sym_buffer.buffer,
-        sym_buffer.local_buffer,
+        local_buffer,
         sym_buffer.handle.buffer_ptrs,
         sym_buffer.handle.signal_ptrs,
         sym_buffer.group.rank(),
@@ -1870,7 +1871,7 @@ def fp8_mega_moe(
         tokens_all_ranks,
         decode_buffer,
         clamp_after_silu,
-        sym_buffer._capture_vote if decode_buffer else None,
+        use_decode_phased,
     )
 
 
