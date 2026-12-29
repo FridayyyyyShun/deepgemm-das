@@ -44,9 +44,9 @@ else:
     )
 
 
-# NOTE: the fused kernel picks LL/HT per rank inside the C++ launcher
-# (expected_tokens_per_expert vs DG_MEGA_HT_EXPECTED/--THRESHOLD, default
-# 13.0 in expected units).  There is no python-side fused threshold anymore.
+# The C++ launcher picks LL/HT per rank. V4.1 EPLB has an earlier BM64
+# crossover than the generic 13 rows/expert. DG_MEGA_HT_EXPECTED and
+# DG_MEGA_HT_THRESHOLD override the automatic selection.
 # DeepEP normal buffer size and config (aligned with HCU baseline)
 # Supernode EP16: DeepEP normal-mode NVL buffer is mapped once per peer, so
 # 2 GiB x 15 peers can exhaust the mapping space on a 16-card node. Allow an
@@ -741,16 +741,15 @@ def run_fused(
     x_local: torch.Tensor,        # bf16 [tokens_local, hidden]
     topk_idx: torch.Tensor,
     topk_weights: torch.Tensor,
-    l1_weights,                   # (w6, sf) tuple from transform_weights_for_mega_moe
-    l2_weights,                   # (w6, sf) tuple
+    l1_weights,                   # (packed, sf) tuple from transform_weights_for_mega_moe
+    l2_weights,                   # (packed, sf) tuple
     y: torch.Tensor,
     sym_buffer: megamoe.SymmBuffer,
 ):
     """Call the unified fused mega_moe kernel via deepgemm.mega.fp8_mega_moe.
 
-    One entry for all token counts: the C++ dispatcher selects LL or HT per
-    rank from expected_tokens_per_expert (DG_MEGA_HT_EXPECTED/--THRESHOLD,
-    default 13.0 expected units).  Both consume the same Marlin w6 weights.
+    The C++ dispatcher selects LL or HT per rank when phased decode is off.
+    Both families use the same packed weight tuples.
     """
     # --- Fused pre-quantize + copy: bf16 -> FP8 channelwise quant + topk copy ---
     num_tokens = x_local.shape[0]
@@ -758,7 +757,6 @@ def run_fused(
         x_local, topk_idx, topk_weights, sym_buffer, num_tokens
     )
 
-    # Launch unified fused kernel -- (w6, sf) weight tuples, auto LL/HT.
     # Pass the same activation clamp the ref kernels apply -- otherwise the
     # fused side runs unclamped (default inf) while the ref truncates at
     # ACTIVATION_CLAMP, producing a systematic one-sided output bias.
@@ -1055,9 +1053,8 @@ def test(
     torch.cuda.empty_cache()
     print(f"[rank {rank_idx}] <<< l1_weights_fp8 ready, shape={l1_weights.shape}", flush=True)
 
-    # Keep non-interleaved 3D copies: the reference path expects separated
-    # gate/up halves for its SiLU kernel, while the fused-side gate/up
-    # interleave + Marlin pack happens inside transform_weights_for_mega_moe.
+    # Keep the original gate/up halves for the reference SiLU. The fused
+    # path selects its layout in transform_weights_for_mega_moe.
     l1_weights_fp8_ref = l1_weights.contiguous()
     l1_weights_fp8 = l1_weights.contiguous()
 
@@ -1131,9 +1128,6 @@ def test(
 
     # Keep a 3D copy for the fused kernel (which expects [E, hidden, ih])
     l2_weights_fp8 = l2_weights.contiguous()
-
-    # l2 has no gate/up interleave; the masked-GEMM ref path reuses the same
-    # Marlin w6 tensor as the fused path (transformed_l2_weights[0]).
 
     element_size = l2_weights.element_size()
     num_elements = l2_weights.numel()
@@ -1379,14 +1373,9 @@ def test(
     x_ref = input_fp8.to(torch.float32) * x_sf_local
     x_ref = x_ref.to(torch.bfloat16)
 
-    # NV-style weight transform: gate/up interleave (granularity 8) +
-    # Marlin w6 pack; returns (w6, sf) tuples consumed by fp8_mega_moe.
     print(f"[rank {rank_idx}] >>> preparing MegaMoE weights (transform_weights_for_mega_moe)", flush=True)
-    # This test packs weights BEFORE creating SymmBuffer, so it must publish
-    # the capacity explicitly; otherwise transform_weights_for_mega_moe falls
-    # back to the default 256 and may pick a different layout than the buffer.
-    # If your flow creates SymmBuffer first, its __init__ already records the
-    # capacity via set_megamoe_w8a8_decode_opt_max_tokens, and this call is unnecessary.
+    # Packing precedes SymmBuffer creation here. Publish the capacity for
+    # decode-only encodings. Raw FP8 pair32 works with either workspace.
     megamoe.set_megamoe_w8a8_decode_opt_max_tokens(max_tokens)
     paired_gate_up = os.environ.get("DG_TEST_PAIRED_GATE_UP")
     transformed_l1_weights, transformed_l2_weights = \
@@ -1531,8 +1520,7 @@ def test(
         _start_hang_watchdog(sym_buffer, rank_idx, num_ranks, num_experts,
                              max_tokens, num_topk)
 
-    # Fused path consumes (w6, sf) weight tuples from
-    # transform_weights_for_mega_moe -- one Marlin set for both LL and HT.
+    # Keep the layout tags returned by transform_weights_for_mega_moe.
     fused_args = (
         x_ref, topk_idx, topk_weights,
         transformed_l1_weights, transformed_l2_weights,

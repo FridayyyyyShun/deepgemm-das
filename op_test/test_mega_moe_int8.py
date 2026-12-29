@@ -243,7 +243,8 @@ def run(rank, args):
         packed_l1, packed_l2 = megamoe.transform_weights_for_mega_moe(l1, l2)
         for packed, raw in ((packed_l1, l1), (packed_l2, l2)):
             experts, n, k = raw[0].shape
-            expected = ((experts, k // 64, n // 32, 2, 4, 16, 16) if buffer.decode
+            phased = buffer.decode and os.getenv("MEGAMOE_W8A8_DECODE_OPT_ENABLE") == "1"
+            expected = ((experts, k // 64, n // 32, 2, 4, 16, 16) if phased
                         else (experts, k // 64, n // 16, 4, 16, 16))
             if packed[0].shape != expected:
                 raise AssertionError(f"INT8 MegaMoE expected packed shape {expected}, got {packed[0].shape}")

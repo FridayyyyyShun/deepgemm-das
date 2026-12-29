@@ -846,7 +846,7 @@ template <uint32_t kNumTopk, uint32_t kHidden, uint32_t kIntermediateHidden,
           bool Striped = false, bool ClampAfterSiLU = false>
 __global__ __attribute__((aligned(4096)))
 __launch_bounds__((kBlockM == 48 || WideGrid ? 8u : 4u) * kWarpSize,
-                  kBlockM == decode_pair32::kPacketRows ? decode_pair32::kPacketCTAsPerCU :
+                  kBlockM == decode_pair32::kPacketRows ? kBlocks / 64 :
                   kBlockM == 48 ? kDecodeBM48CTAsPerCU : (WideGrid ? (Grouped ? 2u : 1u) : 3u))
 void mega_moe_fp8_kernel_decode_tail32(
     hip_bfloat16* y, const char* l1_weights, const char* l2_weights,
@@ -860,7 +860,13 @@ void mega_moe_fp8_kernel_decode_tail32(
     constexpr bool Direct = StaticCapacity != 0 && !LargeGrid;
     constexpr bool PushRows = LargeGrid && StaticCapacity == 0;
     constexpr bool PullCounts = StaticCapacity != 0;
-    static_assert(!Direct || (Interleaved && kBlockM == 16 && kNumRanks == 8 && kPackScatterRows));
+    constexpr bool RawEPLB = !Grouped && !Compact && !kIsInt8 && kNumTopk == 6 &&
+        decode_pair32::eplb_topology(kNumTopk, kNumExpertsPerRank, kNumRanks) &&
+        kHidden == 5120 && kIntermediateHidden == 2304;
+    constexpr bool RawDirect = RawEPLB && Direct && WideGrid &&
+        kBlocks == decode_pair32::raw_eplb_grid(Interleaved, false, false).blocks;
+    static_assert(!Direct || ((Interleaved || RawDirect) && kBlockM == 16 &&
+                              kNumRanks == 8 && kPackScatterRows));
     static_assert(!WideGrid || (Direct && !Compact));
     if constexpr (PullCounts) num_max_tokens_per_rank = StaticCapacity;
     constexpr uint32_t hidden = kHidden;
@@ -875,9 +881,10 @@ void mega_moe_fp8_kernel_decode_tail32(
     constexpr uint32_t topk = kNumTopk;
     constexpr uint32_t rows = kBlockM;
     constexpr uint32_t Waves = (rows == 48 || WideGrid) ? 8u : 4u;
-    static_assert(!LargeGrid || (Grouped && Striped && Interleaved && kPackScatterRows && kFuseCompletion &&
-                  kNumRanks == 8 && kNumExpertsPerRank <= kWarpSize && topk == 6 &&
-                  kBlocks == decode_pair32::kDispatchBlocks && Waves == 4));
+    static_assert(!LargeGrid || ((RawEPLB || (Grouped && Striped && Interleaved)) &&
+                  kPackScatterRows && kFuseCompletion && kNumRanks == 8 &&
+                  kNumExpertsPerRank <= kWarpSize && topk == 6 && Waves == 4 &&
+                  kBlocks == (Grouped || PushRows ? decode_pair32::kDispatchBlocks : decode_pair32::kRawPullBlocks)));
     static_assert(decode_pair32::kPacketMaxExpertsPerRank == kWarpSize);
     static_assert(rows == 16 || rows == 32 || rows == 48 || LargeGrid);
     // Per-lane expert fold (mirrors scheduler.cuh's MegaMoEScheduler): slot s
@@ -893,7 +900,7 @@ void mega_moe_fp8_kernel_decode_tail32(
                   "decode specialized instance exceeds kMaxExpertsPerRank");
     // The four-wave packet grid fits each CTA in 12 KiB of dynamic LDS.
     // All CTAs must be resident together for the grid barriers below.
-    constexpr uint32_t CTAsPerCU = LargeGrid ? decode_pair32::kPacketCTAsPerCU :
+    constexpr uint32_t CTAsPerCU = LargeGrid ? kBlocks / 64 :
                                       (rows == 48 ? kDecodeBM48CTAsPerCU : 3u);
     // The decode path owns a dedicated single-scale L2 activation buffer, so
     // the group-wise l2_sf_layout used by the unified kernels is untouched.
@@ -906,6 +913,9 @@ void mega_moe_fp8_kernel_decode_tail32(
     // The grid can use fewer CTAs than the workspace was sized for.
     constexpr uint32_t workspace_cus = WorkspaceCUs ? WorkspaceCUs : kBlocks / CTAsPerCU;
     constexpr bool stream = Grouped && Direct && kNumExpertsPerRank != 0 && workspace_cus == 64;
+    // The raw grids also have fixed placement and precomputed scatter
+    // addresses, independently of how their weight planes are ordered.
+    constexpr bool fixed_pool = Interleaved || RawDirect || LargeGrid;
     static_assert(!stream || (kSchedule == DecodeG1Schedule::Narrow && WideGrid && !Compact));
     // Streaming G1 needs one 32-bit progress word per CTA. The non-ring
     // pool has at least this many rows before rounding to whole blocks.
@@ -913,10 +923,11 @@ void mega_moe_fp8_kernel_decode_tail32(
         kNumRanks * StaticCapacity * kNumTopk + kNumExpertsPerRank * (kMaxCandidateBlockM - 1));
     static_assert(kBlocks <= 65535 && kBlocks <= workspace_cus * CTAsPerCU);
     static_assert(!PrivateA || (Interleaved && Compact && rows == 16));
-    constexpr uint32_t g1_columns = (Interleaved && ((Compact && !PrivateA) || Waves == 8 || LargeGrid)) ? 256 :
+    constexpr bool wide_g1 = fixed_pool && ((Compact && !PrivateA) || Waves == 8 || (LargeGrid && Grouped));
+    constexpr uint32_t g1_columns = wide_g1 ? 256 :
         (kSchedule == DecodeG1Schedule::Narrow ? 128 : 256);
-    constexpr uint32_t g2_columns = (Interleaved && Waves == 4) ? 128 : 256;
-    constexpr bool overlap = (Interleaved || rows == 16) && !kIsInt8 && kSchedule == DecodeG1Schedule::Narrow;
+    constexpr uint32_t g2_columns = (fixed_pool && Waves == 4) ? 128 : 256;
+    constexpr bool overlap = (fixed_pool || rows == 16) && !kIsInt8 && kSchedule == DecodeG1Schedule::Narrow;
     constexpr uint32_t g1_tiles_per_group = 2 * intermediate / g1_columns;
     constexpr uint32_t g2_tiles_per_group = hidden / g2_columns;
     __shared__ uint64_t ready_group;
@@ -925,7 +936,7 @@ void mega_moe_fp8_kernel_decode_tail32(
     constexpr bool queue_g1 = !stream && (Interleaved || (overlap && kNumTopk == 6 &&
         kNumExpertsPerRank == 52 && kNumRanks == 8));
     // Let the remaining CTAs start G2 as soon as the first group is ready.
-    constexpr uint32_t g1_blocks = LargeGrid ? 4 * workspace_cus : kBlocks;
+    constexpr uint32_t g1_blocks = LargeGrid && kBlocks > 4 * workspace_cus ? 4 * workspace_cus : kBlocks;
     // The combine loop handles 8 BF16 values per lane per int4 chunk.  Step5
     // hidden=4096 gave 8 chunks; V4.1 hidden=5120 needs 10.
     constexpr uint32_t combine_chunks = hidden / (8 * kWarpSize);
@@ -986,8 +997,10 @@ void mega_moe_fp8_kernel_decode_tail32(
     };
     __shared__ CombinePointers combine;
     if constexpr (LargeGrid) {
-        if (threadIdx.x < 16)
-            decode_pair32::grouped_tables()[threadIdx.x] = decode_pair32::GroupedFP8<4608>::table(threadIdx.x);
+        if constexpr (Grouped) {
+            if (threadIdx.x < 16)
+                decode_pair32::grouped_tables()[threadIdx.x] = decode_pair32::GroupedFP8<4608>::table(threadIdx.x);
+        }
         if (threadIdx.x == 0) {
             combine.ids = slices.input_topk_idx_buffer.get_data_buffer<int64_t>(0);
             combine.weights = slices.input_topk_weights_buffer.get_data_buffer<float>(0);
@@ -1012,22 +1025,6 @@ void mega_moe_fp8_kernel_decode_tail32(
             const auto* peer = get_peer_buffer_ptrs(sym_buffer)[threadIdx.x];
             peer_delta[threadIdx.x] = reinterpret_cast<intptr_t>(peer) -
                                        reinterpret_cast<intptr_t>(sym_buffer);
-        }
-    }
-    if constexpr (overlap) {
-        // These rank-local arrival words do not carry dispatch or Ring state.
-        for (uint32_t i = block * blockDim.x + threadIdx.x; i < workspace.num_l1_pool_blocks;
-             i += kBlocks * blockDim.x)
-            *workspace.get_l1_arrival_count_ptr(i) = 0;
-        // Decode owns this storage while its persistent kernel is running.
-        // The unified kernel uses the same words as its L2 arrival masks.
-        for (uint32_t i = block * blockDim.x + threadIdx.x; i < workspace.num_max_pool_blocks;
-             i += kBlocks * blockDim.x)
-            *workspace.get_l2_arrival_mask_ptr(i) = 0;
-        if (block == 0 && threadIdx.x == 0) {
-            if constexpr (queue_g1) *workspace.get_dispatch_chunk_cursor_ptr() = g1_blocks;
-            *workspace.get_l1_tile_cursor_ptr() = 0;
-            *workspace.get_l2_tile_cursor_ptr() = 0;
         }
     }
     using Packets = decode_pair32::DispatchPackets;
@@ -1099,7 +1096,7 @@ void mega_moe_fp8_kernel_decode_tail32(
     // expert. Reserve whole blocks for each expert from that allowance.
     // With fixed placement we can fetch the token in the routing pass.
     constexpr uint32_t fixed_rows = LargeGrid ? rows : (rows == 16 ? 32 : 96);
-    static_assert(!Interleaved || (fixed_rows < kMaxCandidateBlockM && fixed_rows % rows == 0 && overlap));
+    static_assert(!fixed_pool || (fixed_rows < kMaxCandidateBlockM && fixed_rows % rows == 0 && overlap));
     // Decode owns the local metadata area. Its base follows whole 384-row
     // pool blocks. Cache one aligned destination per row for the fixed grid.
     static_assert(sizeof(TokenSrcMetadata) >= sizeof(uintptr_t));
@@ -1194,7 +1191,7 @@ void mega_moe_fp8_kernel_decode_tail32(
                 routes[route_base + lane] = descriptor;
                 route = descriptor;
             }
-            if constexpr (Interleaved) {
+            if constexpr (fixed_pool) {
                 fan_out(source, route, [](uint32_t expert, uint32_t ordinal) {
                     return ordinal < fixed_rows ? expert * fixed_rows + ordinal : UINT32_MAX;
                 }, input, Direct ? 1u : 0u);
@@ -1214,7 +1211,7 @@ void mega_moe_fp8_kernel_decode_tail32(
     // Counts are immutable until rank completion. All waves therefore
     // agree about entering this fallback and its grid barrier.
     bool dense_pool = true;
-    if constexpr (Interleaved) {
+    if constexpr (fixed_pool) {
         const uint32_t count = lane < experts_per_rank
             ? static_cast<uint32_t>(*workspace.get_expert_recv_count_sum_ptr(lane)) : 0;
         bool overflow = count > fixed_rows;
@@ -1261,7 +1258,7 @@ void mega_moe_fp8_kernel_decode_tail32(
             [&](uint32_t e) {
                 return static_cast<uint32_t>(*workspace.get_expert_recv_count_sum_ptr(e));
             });
-        if constexpr (Interleaved) {
+        if constexpr (fixed_pool) {
             if (!dense_pool) {
                 #pragma unroll
                 for (uint32_t s = 0; s < kExpertsPerLane; ++s)
@@ -1305,7 +1302,7 @@ void mega_moe_fp8_kernel_decode_tail32(
             const auto* scale = slices.l1_sf_buffer.get_data_buffer<float>(tile.pool_row);
             const auto* weight_scale = l1_scales + tile.expert * 2 * intermediate;
             auto* output = slices.decode_l1_activation_buffer.get_data_buffer<uint16_t>(tile.pool_row);
-            if constexpr (LargeGrid) {
+            if constexpr (LargeGrid && Grouped) {
                 static_assert(columns == 256 && Waves == 4 && rows == 64 && kSfStride == 1);
                 const int live = __builtin_amdgcn_readfirstlane(tile.valid_rows);
                 auto pair = [&](auto height) {
@@ -1322,7 +1319,7 @@ void mega_moe_fp8_kernel_decode_tail32(
                 const auto* b = Interleaved ? l1_weights : l1_weights + uint64_t(tile.expert) * bytes;
                 decode_pair32::tile<2 * intermediate, hidden, columns, true, false, Waves,
                                     false, false, ClampAfterSiLU, kSfStride, rows, kIsInt8, Compact, Interleaved,
-                                    PrivateA, kNumExpertsPerRank, Grouped, stream, Striped>(
+                                    PrivateA, kNumExpertsPerRank, Grouped, stream, Striped, RawDirect>(
                     a, scale, b, weight_scale, column, tile.valid_rows, scratch, output, nullptr,
                     activation_clamp, fast_math, tile.expert, experts_per_rank);
             }
@@ -1348,7 +1345,8 @@ void mega_moe_fp8_kernel_decode_tail32(
                     const uint32_t prior = __hip_atomic_fetch_add(
                         arrivals, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
                     if constexpr (queue_g1) {
-                        next_g1 = __hip_atomic_fetch_add(workspace.get_dispatch_chunk_cursor_ptr(), 1u,
+                        // The cursor counts dynamic tickets, after the static first pass.
+                        next_g1 = g1_blocks + __hip_atomic_fetch_add(workspace.get_dispatch_chunk_cursor_ptr(), 1u,
                             __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
                     }
                     overlap_ticket = prior + 1;
@@ -1469,7 +1467,7 @@ void mega_moe_fp8_kernel_decode_tail32(
         constexpr bool pipeline_g2 = stream || LargeGrid;
         const uint32_t total = pipeline_g2 ? group_count * g2_tiles_per_group : g2_fold.total_tiles;
         const uint32_t remainder = total % kBlocks;
-        const uint32_t split_tiles = !Interleaved && overlap && remainder <= kBlocks / 2 ? remainder : 0u;
+        const uint32_t split_tiles = !fixed_pool && overlap && remainder <= kBlocks / 2 ? remainder : 0u;
         const uint32_t split_start = total - split_tiles;
         const uint32_t ticket_count = total + split_tiles;
         uint64_t compute_ticks = 0, scatter_ticks = 0;
@@ -1591,7 +1589,7 @@ void mega_moe_fp8_kernel_decode_tail32(
                 }
                 decode_pair32::tile<hidden, intermediate, columns, false, false, math_waves,
                                     false, false, false, kSfStride, rows, kIsInt8, Compact, Interleaved,
-                                    PrivateA, kNumExpertsPerRank, Grouped, stream, Striped>(
+                                    PrivateA, kNumExpertsPerRank, Grouped, stream, Striped, RawDirect>(
                     reinterpret_cast<const char*>(slices.l2_token_buffer.get_data_buffer(gemm_tile.pool_row)),
                     slices.decode_l2_sf_buffer.get_data_buffer<float>(gemm_tile.pool_row),
                     l2_weights + static_cast<uint64_t>(Interleaved ? 0u : gemm_tile.expert) * (hidden * intermediate / 4 * (Compact ? 3 : 4)),
@@ -1632,7 +1630,7 @@ void mega_moe_fp8_kernel_decode_tail32(
                 if constexpr (!pipeline_g2) __syncthreads();
                 scatter_ticks += phase_profile_clock(profile) - scatter_begin;
             };
-            if constexpr (overlap && !Interleaved) {
+            if constexpr (overlap && !fixed_pool) {
                 if (index >= split_start)
                     run_g2(std::integral_constant<uint32_t, g2_columns / 2>{});
                 else
@@ -1745,8 +1743,45 @@ void mega_moe_fp8_kernel_decode_tail32(
         for (uint32_t c = 0; c < 8; ++c) elements[c] = hip_bfloat16(values[c]);
         reinterpret_cast<int4*>(y + token * hidden)[elem] = result;
     }
+    // The existing completion barrier has retired all G1 and G2 users.
+    // Combine does not consult the local work queues, even on empty ranks.
+    if constexpr (overlap) {
+        // Give cleanup to the CTAs with the fewest combine jobs first.
+        const uint32_t tid = (kBlocks - 1 - block) * blockDim.x + threadIdx.x;
+        if (tid == 0) {
+            *workspace.get_dispatch_chunk_cursor_ptr() = 0;
+            *workspace.get_l1_tile_cursor_ptr() = 0;
+            *workspace.get_l2_tile_cursor_ptr() = 0;
+        }
+        // Fixed placement may have holes. Dense fallback packs groups
+        // contiguously. Streaming publishes one progress word per CTA.
+        const uint32_t fixed_span = fixed_pool ? experts_per_rank * (fixed_rows / rows) : 0u;
+        const uint32_t span = stream ? kBlocks : (group_count > fixed_span ? group_count : fixed_span);
+        for (uint32_t i = tid; i < span; i += kBlocks * blockDim.x)
+            *workspace.get_l1_arrival_count_ptr(i) = 0;
+        for (uint32_t i = tid; i < group_count; i += kBlocks * blockDim.x)
+            *workspace.get_l2_arrival_mask_ptr(i) = 0;
+    }
+
     phase_profile_stamp(profile, 7);
 #endif
+}
+
+template <bool Interleaved, bool Large, uint32_t Capacity>
+inline auto raw_eplb_kernel() {
+    constexpr auto grid = decode_pair32::raw_eplb_grid(Interleaved, Large, Capacity == 0);
+    return &mega_moe_fp8_kernel_decode_tail32<
+        6, 5120, 2304, 52, 8, grid.blocks, Large ? decode_pair32::kPacketRows : 16,
+        DecodeG1Schedule::Narrow, true, true, false, false, Interleaved, Capacity, false, 64, grid.waves == 8>;
+}
+
+template <bool Interleaved>
+inline auto select_raw_eplb(int capacity, bool large) {
+    if (large)
+        return capacity == 4096 ? raw_eplb_kernel<Interleaved, true, 4096>()
+                                : raw_eplb_kernel<Interleaved, true, 0>();
+    return capacity == 32 ? raw_eplb_kernel<Interleaved, false, 32>()
+                          : raw_eplb_kernel<Interleaved, false, 4096>();
 }
 
 template <uint32_t TopK, uint32_t Experts, uint32_t CUs, uint32_t Capacity>

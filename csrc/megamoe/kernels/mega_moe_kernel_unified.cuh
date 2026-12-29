@@ -6,19 +6,14 @@
 // Fused MegaMoE kernel for HCU gfx938 --UNIFIED SPLIT-BLOCK architecture.
 // Single kernel covering both the LL (low-latency) and HT (high-throughput)
 // paths; the GEMM family is selected by the instantiated block-M:
-//   kBlockMTile <= 48  -> LL channelwise/groupwise GEMM (raw 3D weights)
-//   kBlockMTile >= 64  -> HT gemm_ht_tile GEMM (Marlin 6D weights)
-// HT uses high-throughput GEMM (gemm_ht_tile) with:
-//   - BM=128, BN=256, BK=64 (larger M tile for better compute density)
-//   - A matrix loaded via matrix_load_64x16_b8_t_lds (hardware LDS write)
-//   - B matrix uses w6_offset indexing (Marlin permuted 6D weights)
-//   - 8 warps with kNFragments=2 per warp
-//   - Double-buffered A (LDS) and B (registers)
-//   - Output written directly to GMEM (no SMEM staging)
+//   kBlockMTile <= 48  -> LL channelwise/groupwise GEMM
+//   kBlockMTile >= 64  -> HT GEMM with A staged in LDS and B in registers
+// Both families read the same packed weights. The launch specializes the
+// B reader, activation packing and return order together.
 //
 // Block split by role:
-//   - Blocks 0..kNumDispatchSMs-1:  DISPATCH blocks (all 16 warps do dispatch)
-//   - Blocks kNumDispatchSMs..63:   EPILOGUE blocks (all 16 warps do GEMM/SiLU/scatter)
+//   - Blocks 0..kNumDispatchSMs-1 dispatch tokens, then participate in L2.
+//   - The remaining blocks run both GEMMs and the fused activations.
 //
 // Benefits over the original fused-block design:
 //   1. Role-internal sync uses __syncthreads (hardware barrier) instead of
@@ -163,8 +158,10 @@ static __device__ __forceinline__ void prime_ht_a(
 // A lane reads two consecutive INT8 dwords. Its second dword and the
 // matching lane's first dword form two contiguous BF16 output vectors
 // after exchanging the high/low halves with lane ^ 2.
+template <bool Pair32>
 static __device__ __forceinline__ megamoe_vec4i_t restore_return_pairs(
     megamoe_vec4i_t value, uint32_t lane) {
+    if constexpr (Pair32) return value;
     const bool high = (lane & 2u) != 0;
     megamoe_vec4i_t result;
     #pragma unroll
@@ -176,14 +173,17 @@ static __device__ __forceinline__ megamoe_vec4i_t restore_return_pairs(
     return result;
 }
 
+template <bool Pair32>
 __device__ __forceinline__ uint32_t restored_return_column(uint32_t column) {
+    if constexpr (Pair32)
+        return (column & ~56u) | ((column & 48u) >> 1) | ((column & 8u) << 2);
     // Within a 64-column group, the lane bits [2 1 0] map to [0 1 2].
     return (column & ~63u) | ((column & 8u) << 2) | (column & 16u) | ((column & 32u) >> 2);
 }
 
 // One wave scatters a complete LL row. Each 16-lane subgroup quantizes
 // 64 columns and the wave writes 256 contiguous bytes from the LDS tile.
-template <bool MmacOrder>
+template <bool MmacOrder, bool Pair32>
 static __device__ __forceinline__ void scatter_ll_l2_returns(
     const float* tile, uint32_t column_base, uint8_t* const* destinations,
     uint32_t rows, uint32_t hidden) {
@@ -209,14 +209,14 @@ static __device__ __forceinline__ void scatter_ll_l2_returns(
             *reinterpret_cast<float*>(dst + packed_return_scale_offset(hidden, scale_group)) =
                 peak * (1.0f / qmax);
         *reinterpret_cast<uint32_t*>(dst + payload_base +
-            (MmacOrder ? mmac_return_column(column) : column)) = pack_ht_return_four(
+            (MmacOrder ? mmac_return_column<Pair32>(column) : column)) = pack_ht_return_four(
             values[0] * inverse, values[1] * inverse, values[2] * inverse, values[3] * inverse);
     }
 }
 
 // Fallback for tiles that stage their L2 output in BF16. A wave owns one
 // 64-column group and scatters its quantized bytes in the same layout as HT.
-template <bool MmacOrder>
+template <bool MmacOrder, bool Pair32>
 static __device__ __forceinline__ void scatter_staged_l2_returns(
     const hip_bfloat16* tile, uint32_t stride, uint32_t columns, uint32_t column_base,
     uint8_t* const* destinations,
@@ -243,12 +243,12 @@ static __device__ __forceinline__ void scatter_staged_l2_returns(
         const uint32_t byte2 = __shfl_xor(byte, 2, kWarpSize);
         const uint32_t byte3 = __shfl_xor(byte, 3, kWarpSize);
         if ((lane & 3) == 0)
-            *reinterpret_cast<uint32_t*>(slot + offset + (MmacOrder ? mmac_return_column(lane) : lane)) =
+            *reinterpret_cast<uint32_t*>(slot + offset + (MmacOrder ? mmac_return_column<Pair32>(lane) : lane)) =
                 byte | (byte1 << 8) | (byte2 << 16) | (byte3 << 24);
     }
 }
 
-template <uint32_t kHidden, uint32_t kTopk, bool MmacOrder>
+template <uint32_t kHidden, uint32_t kTopk, bool MmacOrder, bool Pair32>
 static __device__ __forceinline__ void combine_ll_l2_returns(
     hip_bfloat16* y, const BufferSlices* slices, uint32_t num_tokens) {
     constexpr uint32_t kVectorColumns = 8;
@@ -322,15 +322,15 @@ static __device__ __forceinline__ void combine_ll_l2_returns(
             #pragma unroll
             for (uint32_t i = 0; i < kVectorColumns / 2; ++i)
                 out[i] = static_cast<int32_t>(pack_bf16x2_ht(accum[i][0], accum[i][1]));
-            const uint32_t dst = MmacOrder ? restored_return_column(column) : column;
-            if constexpr (MmacOrder) out = restore_return_pairs(out, lane);
+            const uint32_t dst = MmacOrder ? restored_return_column<Pair32>(column) : column;
+            if constexpr (MmacOrder) out = restore_return_pairs<Pair32>(out, lane);
             *reinterpret_cast<megamoe_vec4i_t*>(y + static_cast<uint64_t>(token) * kHidden + dst) = out;
         }
     }
 }
 
 // Split each staged return row across two waves, as in the direct HT path.
-template <bool MmacOrder>
+template <bool MmacOrder, bool Pair32>
 static __device__ __forceinline__ void combine_staged_l2_returns(
     hip_bfloat16* y, const BufferSlices* slices, uint32_t num_tokens,
     uint32_t hidden, uint32_t topk) {
@@ -376,8 +376,8 @@ static __device__ __forceinline__ void combine_staged_l2_returns(
             #pragma unroll
             for (uint32_t j = 0; j < kVectorColumns / 2; ++j)
                 out[j] = static_cast<int32_t>(pack_bf16x2_ht(accum[2 * j], accum[2 * j + 1]));
-            const uint32_t dst = MmacOrder ? restored_return_column(column) : column;
-            if constexpr (MmacOrder) out = restore_return_pairs(out, lane);
+            const uint32_t dst = MmacOrder ? restored_return_column<Pair32>(column) : column;
+            if constexpr (MmacOrder) out = restore_return_pairs<Pair32>(out, lane);
             *reinterpret_cast<megamoe_vec4i_t*>(y + static_cast<uint64_t>(token) * hidden + dst) = out;
         }
     }
@@ -405,7 +405,7 @@ static __device__ __forceinline__ void accumulate_return_four(
 // The two waves for a token each read 40 scale groups and five 512-byte
 // stripes. Fetch the next stripes while combining the current one. A masked
 // slot is allocated but may contain arbitrary bytes from an earlier launch.
-template <uint32_t kTopk>
+template <uint32_t kTopk, bool Pair32>
 static __device__ __forceinline__ void combine_s64_l2_returns(
     hip_bfloat16* y, const BufferSlices& slices, uint32_t num_tokens,
     uint32_t sm, uint32_t warp, uint32_t lane) {
@@ -427,7 +427,7 @@ static __device__ __forceinline__ void combine_s64_l2_returns(
     // Replicate a valid lane for unused entries. All lanes then issue the
     // same loads with no masked register merge before the explicit wait.
     const uint32_t scale_offset = packed_return_scale_offset(5120, start / 64 + (lane < 40 ? lane : 0));
-    const uint32_t dst = (start + restored_return_column(lane * 8)) * sizeof(hip_bfloat16);
+    const uint32_t dst = (start + restored_return_column<Pair32>(lane * 8)) * sizeof(hip_bfloat16);
     uint32_t offset[kStripes];
     #pragma unroll
     for (uint32_t j = 0; j < kStripes; ++j) {
@@ -511,7 +511,7 @@ static __device__ __forceinline__ void combine_s64_l2_returns(
             #pragma unroll
             for (uint32_t i = 0; i < 4; ++i)
                 packed[i] = static_cast<int32_t>(pack_bf16x2_ht(acc[2 * i], acc[2 * i + 1]));
-            const auto result = restore_return_pairs(packed, lane);
+            const auto result = restore_return_pairs<Pair32>(packed, lane);
             asm volatile("global_store_dwordx4 %0, %1, %2 slc"
                          :: "v"(dst + j * 1024), "v"(result), "s"(out + row) : "memory");
         }
@@ -613,7 +613,7 @@ template <uint32_t kNumTopk, uint32_t kHidden, uint32_t kIntermediateHidden,
           bool kL1TailAllWarps = false,
           uint32_t kL1WideTilesArg = 0,
           bool kAdjacentGateUp = false,
-          bool kStaticFastMath = false>
+          bool kStaticFastMath = false, UnifiedPack kPack = UnifiedPack::W6>
 __global__ __launch_bounds__(kNumTotalWarps * kWarpSize, 1)
 void mega_moe_fp8_kernel_unified(
     hip_bfloat16* y,
@@ -729,6 +729,8 @@ void mega_moe_fp8_kernel_unified(
     constexpr uint32_t BLOCK_N = kBlockNTile;     // 256 or 512
     constexpr uint32_t BLOCK_K = kBlockKTile;
     constexpr bool kLLGemm = BLOCK_M <= 48;
+    using Weight = UnifiedWeight<kPack, kNumExpertsPerRank>;
+    static_assert(!Weight::paired || (kAdjacentGateUp && !kIsInt8 && BLOCK_M <= 128));
     constexpr uint32_t L1_SHAPE_N = 2 * kIntermediateHidden;
     constexpr uint32_t L1_SHAPE_K = kHidden;
     constexpr uint32_t L2_SHAPE_N = kHidden;
@@ -1061,9 +1063,10 @@ void mega_moe_fp8_kernel_unified(
     constexpr uint32_t kALdsBytes = (kL1PairA128 || kL2PairA128)
         ? kAPairBytes : kAStagesHT * BLOCK_M * BLOCK_K;
     // The wave masks, 6-by-7 tile traversal and the reclaimed scale storage
-    // below are specializations of this 8-rank FP8 layout with either L1 staging policy.
+    // below also fit the four-rank EPLB topology with 52 experts per rank.
     constexpr bool kS64HT = kNumSMs == 64 && kNumDispatchSMs == 4 &&
-        kNumTotalWarps == 12 && kNumRanks == 8 &&
+        kNumTotalWarps == 12 &&
+        (kNumRanks == 8 || (kNumRanks == 4 && kNumExpertsPerRank == 52 && kNumTopk == 6)) &&
         (kNumTopk == 3 || kNumTopk == 6) && kHidden == 5120 && kIntermediateHidden == 2304 &&
         !kLLGemm && !kIsInt8 && kStaticFastMath &&
         kFullRowScale && kL1ShortRows && kUseL2W12X &&
@@ -1799,16 +1802,25 @@ void mega_moe_fp8_kernel_unified(
                         sbase, lane_voff, tmp);
                 };
                 auto issue_store_fast = [&](uint32_t t_off, const vec4i (&tmp)[kChunksPerLane]) __attribute__((always_inline)) {
-                    const uint64_t dst_u64 =
-                        l1_tok_buf_base + static_cast<uint64_t>(l1_tok_base + t_off) * l1_tok_stride;
+                    constexpr uint32_t kStripe = kLLGemm ? Weight::ll_l1_rows : 1;
+                    static_assert(kStripe == 1 || (!kReusePull && kUseGlobalPipe));
+                    const uint32_t row = l1_tok_base + t_off;
+                    const uint64_t dst_u64 = l1_tok_buf_base +
+                        static_cast<uint64_t>(row & -kStripe) * l1_tok_stride + row % kStripe * 16u;
                     const uint32_t lo = static_cast<uint32_t>(
                         __builtin_amdgcn_readfirstlane(static_cast<int>(static_cast<uint32_t>(dst_u64))));
                     const uint32_t hi = static_cast<uint32_t>(
                         __builtin_amdgcn_readfirstlane(static_cast<int>(static_cast<uint32_t>(dst_u64 >> 32))));
                     const uint64_t sbase =
                         (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo);
-                    megamoe_gstore_token_unrolled<kChunksPerLane, kMidIdx, kStepBytes>(
-                        sbase, lane_voff, tmp);
+                    if constexpr (kStripe > 1) {
+                        #pragma unroll
+                        for (int i = 0; i < kChunksPerLane; ++i)
+                            megamoe_gstore_vec4_saddr<0>(sbase, (i * kStepBytes + lane * 16) * kStripe, tmp[i]);
+                    } else {
+                        megamoe_gstore_token_unrolled<kChunksPerLane, kMidIdx, kStepBytes>(
+                            sbase, lane_voff, tmp);
+                    }
                 };
 
                 vec4i tmp0[kChunksPerLane], tmp1[kChunksPerLane];
@@ -2101,19 +2113,15 @@ void mega_moe_fp8_kernel_unified(
             const float* matrixA_scale = slices.l1_sf_buffer.get_data_buffer<float>(l1_m_idx);
 
             if constexpr (kLLGemm) {
-                // ---- LL GEMM: channelwise tile over Marlin-permuted weights ----
-                constexpr uint32_t kLdElementsPerBlockL1 =
-                    (128 / 8) * kWarpSizeLocal * kNumMathWarps *
-                    (BLOCK_N / (kNumMathWarps * 16));
-                const char* matrixB = reinterpret_cast<const char*>(
-                    l1_weights + static_cast<uint64_t>(expert_idx) * L1_SHAPE_N * L1_SHAPE_K
-                    + n_blk * kLdElementsPerBlockL1);
-                const float* matrixB_scale = l1_weights_scale + expert_idx * L1_SHAPE_N
-                    + n_blk * BLOCK_N;
+                // LL channelwise GEMM.
+                const auto matrixB = Weight::template make<L1_SHAPE_N, L1_SHAPE_K>(
+                    l1_weights, expert_idx, epr);
+                const float* matrixB_scale = l1_weights_scale + expert_idx * L1_SHAPE_N;
 
                 // L1PS >= 8 encodes the warp-K variant (masked-GEMM style
                 // warp_k=2 split); the inner pipeline depth is L1PS - 8.
                 constexpr bool kL1WarpK = (kL1PipeStage >= 8);
+                static_assert(!Weight::paired || !kL1WarpK, "Warp-K only accepts W6 weights");
                 constexpr int kL1PipeEff = kL1WarpK ? (kL1PipeStage - 8) : kL1PipeStage;
                 if (epilogue_warp_idx < kNumMathWarps) {
                     // Fused: GEMM epilogue does SwiGLU + group-wise quant (FP8/INT8)
@@ -2124,7 +2132,7 @@ void mega_moe_fp8_kernel_unified(
                         gemm_channelwise_tile_silu_quant_wk<L1_SHAPE_N, L1_SHAPE_K,
                                                BLOCK_M, BLOCK_N, BLOCK_K,
                                                16, kNumMathWarps, kL1PipeEff, 2, kIsInt8>(
-                            matrixA, matrixB, matrixA_scale, matrixB_scale,
+                            matrixA, matrixB.data + n_blk * BLOCK_N * 64, matrixA_scale, matrixB_scale + n_blk * BLOCK_N,
                             0, valid_m,
                             scheduler.get_num_tokens(expert_idx),
                             math_warp_offset,
@@ -2168,9 +2176,9 @@ void mega_moe_fp8_kernel_unified(
                     }
                 }
             } else {
-                // ---- HT GEMM: gemm_ht_tile over Marlin-permuted weights ----
-                const auto* matrixB = l1_weights +
-                    static_cast<uint64_t>(broadcast_lane0(expert_idx)) * L1_SHAPE_N * L1_SHAPE_K;
+                // HT channelwise GEMM.
+                const auto matrixB = Weight::template make<L1_SHAPE_N, L1_SHAPE_K>(
+                    l1_weights, broadcast_lane0(expert_idx), epr);
                 const float* matrixB_scale = l1_weights_scale +
                     broadcast_lane0(expert_idx * L1_SHAPE_N);
 
@@ -2178,7 +2186,7 @@ void mega_moe_fp8_kernel_unified(
                 if (epilogue_warp_idx == 0 && lane == 0 && sm_idx == kNumDispatchSMs) {
                     DG_DBUG_PRINTF("L1HT blk=%d exp=%u m_idx=%u n_blk=%u valid_m=%u A=%p B=%p M=%u\n",
                         (int)blockIdx.x, expert_idx, m_idx, n_blk, valid_m,
-                        (void*)matrixA, (void*)matrixB,
+                        (void*)matrixA, (void*)matrixB.data,
                         scheduler.get_num_tokens(expert_idx));
                 }
 #endif
@@ -2203,7 +2211,7 @@ void mega_moe_fp8_kernel_unified(
                         // all 256 rows x 32 cols (acc[16][2]).
                         gemm_ht_tile_bm256_bk64_silu_quant<L1_SHAPE_N, L1_SHAPE_K,
                                  BLOCK_N, BLOCK_K, kIsInt8>(
-                            matrixA, matrixB, 0,
+                            matrixA, matrixB.data, 0,
                             matrixA_scale, matrixB_scale,
                             0, n_blk, valid_m,
                             scheduler.get_num_tokens(expert_idx),
@@ -2497,7 +2505,7 @@ void mega_moe_fp8_kernel_unified(
                     }
                     decode_pair32::quantize_decode_l1_rows<
                         kIntermediateHidden, kNumThreads / kQuantLanes, 3, kFullRowSfStride,
-                        kQuantLanes, false, kStaticFastMath, kS64HT>(
+                        kQuantLanes, false, kStaticFastMath && !Weight::paired, kS64HT>(
                         slices.l2_output_buffer.get_data_buffer<uint16_t>(0) +
                             static_cast<uint64_t>(stage_row) * kIntermediateHidden,
                         slices.l2_token_buffer.get_data_buffer<uint8_t>(m_idx),
@@ -2880,20 +2888,15 @@ void mega_moe_fp8_kernel_unified(
             if constexpr (kLLGemm) {
                 // ---- LL GEMM: groupwise tile over raw 3D weights, output
                 // staged in SMEM (smem_l2_out) ----
-                constexpr uint32_t kLdElementsPerBlockL2 =
-                    (128 / 8) * kWarpSizeLocal * kNumMathWarps *
-                    (BLOCK_N / (kNumMathWarps * 16));
-                const char* matrixB = reinterpret_cast<const char*>(
-                    l2_weights + static_cast<uint64_t>(expert_idx) * L2_SHAPE_N * L2_SHAPE_K
-                    + n_blk * kLdElementsPerBlockL2);
-                const float* matrixB_scale = l2_weights_scale + expert_idx * L2_SHAPE_N
-                    + n_blk * BLOCK_N;
+                const auto matrixB = Weight::template make<L2_SHAPE_N, L2_SHAPE_K>(
+                    l2_weights, expert_idx, epr);
+                const float* matrixB_scale = l2_weights_scale + expert_idx * L2_SHAPE_N;
                 if (epilogue_warp_idx < kNumMathWarps) {
                     gemm_groupwise_tile<L2_SHAPE_N, L2_SHAPE_K, kGroupQuantSize,
                                          BLOCK_M, BLOCK_N, BLOCK_K,
                                          16, kNumMathWarps, kL2PipeStage, kIsInt8, kLLPacked>(
                         matrixA, matrixB, matrixB_scale,
-                        0, 0, valid_m, smem_l2_out,
+                        0, n_blk, valid_m, smem_l2_out,
                         l2_scheduler.get_num_tokens(expert_idx),
                         math_warp_offset,
                         BLOCK_N,
@@ -2901,9 +2904,9 @@ void mega_moe_fp8_kernel_unified(
                             ? nullptr : reinterpret_cast<float*>(smem_l2_out));
                 }
             } else {
-                // ---- HT GEMM: Marlin permuted weights, direct GMEM output ----
-                const auto* matrixB = l2_weights +
-                    static_cast<uint64_t>(broadcast_lane0(expert_idx)) * L2_SHAPE_N * L2_SHAPE_K;
+                // HT groupwise GEMM with direct global output.
+                const auto matrixB = Weight::template make<L2_SHAPE_N, L2_SHAPE_K>(
+                    l2_weights, broadcast_lane0(expert_idx), epr);
                 // A scales: per-token group-wise [kL2Groups] floats written by
                 // the fused L1 epilogue.
                 const float* matrixA_scale =
@@ -2916,7 +2919,7 @@ void mega_moe_fp8_kernel_unified(
                 if (epilogue_warp_idx == 0 && lane == 0 && sm_idx == 0) {
                     DG_DBUG_PRINTF("L2HT blk=%d exp=%u m_idx=%u n_blk=%u valid_m=%u A=%p B=%p C=%p M=%u\n",
                         (int)blockIdx.x, expert_idx, m_idx, n_blk, valid_m,
-                        (void*)matrixA, (void*)matrixB, (void*)l2_output,
+                        (void*)matrixA, (void*)matrixB.data, (void*)l2_output,
                         l2_scheduler.get_num_tokens(expert_idx));
                 }
 #endif
@@ -2939,7 +2942,7 @@ void mega_moe_fp8_kernel_unified(
                         // boundary ratios read straight from l2_sf in GMEM.
                         gemm_ht_tile_bm256_bk64_groupwise<L2_SHAPE_N, L2_SHAPE_K,
                                  kHTGroupSize, BLOCK_N, BLOCK_K, kIsInt8>(
-                            matrixA, matrixB, 0,
+                            matrixA, matrixB.data, 0,
                             matrixA_scale, matrixB_scale,
                             0, n_blk, valid_m, l2_output,
                             l2_scheduler.get_num_tokens(expert_idx),
@@ -3188,7 +3191,7 @@ void mega_moe_fp8_kernel_unified(
             if constexpr (kStagedReturn) {
                 if (combine_return != HTCombineReturn::Bf16) {
                     if constexpr (kLLPacked) {
-                        scatter_ll_l2_returns<kMmacReturnOrder>(reinterpret_cast<const float*>(smem_l2_out), n_col_base,
+                        scatter_ll_l2_returns<kMmacReturnOrder, Weight::paired>(reinterpret_cast<const float*>(smem_l2_out), n_col_base,
                                               smem_dst_row_ptr, valid_m, kHidden);
                     } else if constexpr (!kHTDirectPacked) {
                         const uint32_t columns = kUseL2W12X
@@ -3197,7 +3200,7 @@ void mega_moe_fp8_kernel_unified(
                         const auto* tile = kLLGemm ? smem_l2_out :
                             l2_output + (kCompactL2Output ? 0u : n_col_base);
                         const uint32_t stride = kLLGemm ? BLOCK_N : kL2ScatterSrcStride;
-                        scatter_staged_l2_returns<kMmacReturnOrder>(
+                        scatter_staged_l2_returns<kMmacReturnOrder, Weight::paired>(
                             tile, stride, columns, n_col_base, smem_dst_row_ptr,
                             valid_m, kHidden);
                     }
@@ -3437,9 +3440,9 @@ void mega_moe_fp8_kernel_unified(
     if constexpr (kStagedReturn) {
         if (combine_return != HTCombineReturn::Bf16) {
             if constexpr (kLLPacked) {
-                combine_ll_l2_returns<kHidden, kNumTopk, kMmacReturnOrder>(y, &slices, num_tokens);
+                combine_ll_l2_returns<kHidden, kNumTopk, kMmacReturnOrder, Weight::paired>(y, &slices, num_tokens);
             } else {
-                combine_staged_l2_returns<kMmacReturnOrder>(y, &slices, num_tokens, kHidden, kNumTopk);
+                combine_staged_l2_returns<kMmacReturnOrder, Weight::paired>(y, &slices, num_tokens, kHidden, kNumTopk);
             }
             DG_PROF_TS(15);
             DG_PHASE(50, 0);
@@ -3448,7 +3451,7 @@ void mega_moe_fp8_kernel_unified(
     }
 
     if constexpr (kS64HT) {
-        combine_s64_l2_returns<kNumTopk>(y, slices, num_tokens,
+        combine_s64_l2_returns<kNumTopk, Weight::paired>(y, slices, num_tokens,
                                          sm_idx, warp_idx, lane);
         DG_PROF_TS(15);
         DG_PHASE(50, 0);
@@ -3657,8 +3660,8 @@ void mega_moe_fp8_kernel_unified(
                     if constexpr (kMmacReturnOrder && kInterleavedReturnScales) {
                         static_assert(kSplitPackedCombine);
                         const uint64_t lane_base = out_base - lane * 16u;
-                        gstore_nt_vec4(lane_base + 2u * restored_return_column(lane * 8u),
-                                       restore_return_pairs(out0, lane));
+                        gstore_nt_vec4(lane_base + 2u * restored_return_column<Weight::paired>(lane * 8u),
+                                       restore_return_pairs<Weight::paired>(out0, lane));
                     } else {
                         gstore_nt_vec4(out_base, out0);
                         if constexpr (!kSplitPackedCombine) gstore_nt_vec4(out_base + 16ull, out1);
