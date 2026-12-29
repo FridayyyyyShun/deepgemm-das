@@ -266,7 +266,12 @@ __host__ __device__ constexpr bool use_mmac_return_order(uint32_t hidden, uint32
     return hidden == 5120 && intermediate == 2304;
 }
 
+// Pair32 MMAC lanes produce two eight-column runs, separated by 32.
+// Encode both runs in one store. This order is shared by all tile sizes.
+template <bool Pair32>
 __host__ __device__ constexpr uint32_t mmac_return_column(uint32_t column) {
+    if constexpr (Pair32)
+        return (column & ~56u) | ((column & 24u) << 1) | ((column & 32u) >> 2);
     return (column & ~60u) | ((column & 12u) << 2) | ((column & 48u) >> 2);
 }
 

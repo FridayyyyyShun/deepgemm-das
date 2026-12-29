@@ -63,13 +63,17 @@ struct InterleavedLayout {
         return (StaticExperts ? StaticExperts : experts) * packets % full_width == 0 ? full_width : narrow;
     }
 
-    __device__ static int first(int experts, int expert, int stage, int panel) {
+    __device__ static int panel_index(int expert, int panel) {
         if constexpr (N == 4608) {
             // G1 reads two gate panels and the matching up panels per group.
             constexpr int half = panels / 2;
             panel = (panel % half / 2) * 4 + (panel / half) * 2 + panel % 2;
         }
-        const int col = expert * panels + panel;
+        return expert * panels + panel;
+    }
+
+    __device__ static int first(int experts, int expert, int stage, int panel) {
+        const int col = panel_index(expert, panel);
         const int start = col & -slab;
         const int rest = experts * panels - start;
         // The last partial group spans multiple K stages without padding.
@@ -195,6 +199,15 @@ constexpr uint32_t kPacketRows = 64;
 constexpr uint32_t kPacketScatterRows = 48;
 constexpr uint32_t kPacketScratchBytes = 2 * kPacketScatterRows * 128;
 constexpr uint32_t kDispatchBlocks = 64 * kPacketCTAsPerCU;
+
+// Raw V4.1 EPLB on 64 CUs. Push needs a CTA per mailbox. Pull can
+// use a smaller grid because each wave strides over its peer's rows.
+constexpr uint32_t kRawPullBlocks = 3 * 64;
+constexpr RawGrid raw_eplb_grid(bool interleaved, bool large, bool push) {
+    if (large) return {push ? kDispatchBlocks : kRawPullBlocks, 4};
+    return {interleaved ? 60u : 64u, 8};
+}
+
 constexpr uint32_t kPacketMaxExpertsPerRank = 64;  // one expert per wave lane
 
 // This predicate is shared by the IPC allocator and *all* decode grids.

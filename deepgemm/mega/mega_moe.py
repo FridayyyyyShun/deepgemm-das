@@ -121,27 +121,21 @@ def _require_fabric_support() -> None:
 # ---------------------------------------------------------------------------
 # Decode (phased) backend selection.
 #
-# The public API (SymmBuffer / get_symm_buffer_for_mega_moe /
-# transform_weights_for_mega_moe / fp8_mega_moe) is unchanged: nobody passes a
-# backend flag.  Everything is decided from the environment plus the model
-# shape, and the buffer, the weight packing and the C++ launcher all read the
-# SAME predicate so they can never disagree.
+# For supported FP8 shapes, LL, HT and phased decode share raw pair32
+# weights. A per-call use_decode_phased=True takes priority over automatic
+# selection and the environment, both in eager execution and in graphs.
 #
-#   MEGAMOE_W8A8_DECODE_OPT_ENABLE=1    force the decode phased kernel where compiled
-#                              (also selects the pair32 weight pack)
-#   MEGAMOE_W8A8_DECODE_OPT_ENABLE=0    force the original unified LL/HT flow (w6 pack)
+#   MEGAMOE_W8A8_DECODE_OPT_ENABLE=1    request phased decode where compiled
+#   MEGAMOE_W8A8_DECODE_OPT_ENABLE=0    default to the unified LL/HT flow
 #   MEGAMOE_W8A8_DECODE_OPT_ENABLE unset
-#                              auto: enable when num_max_tokens_per_rank is
-#                              <= MEGAMOE_W8A8_DECODE_OPT_THRESHOLD (default 256),
-#                              then apply the usual shape/topology checks
+#                              auto: phased if the shared per-rank buffer
+#                              capacity is within the threshold
 #   MEGAMOE_W8A8_DECODE_OPT_THRESHOLD
-#                              auto-enable capacity threshold (default 256)
+#                              inclusive tokens/rank threshold (default 256)
 #   DG_MEGA_DECODE_MAX_CAP     advisory warning bound (default 256).  Larger
-#                              capacities only print a warning -- they do NOT
-#                              silently switch backends, because the weights
-#                              were already packed for the selected one.
+#                              capacities only print a warning.
 #   DG_MEGA_DECODE_VARIANT     "phased" reproduces the Step5 baseline schedule
-#   MEGAMOE_W8A8_DECODE_INTERLEAVE=1
+#   MEGAMOE_W8A8_WEIGHT_INTERLEAVE=1
 #                              interleave V4.1 weights at load time.
 #                              Requires fixed expert placement.
 #   MEGAMOE_W8A8_DECODE_COMPACT_CARRIER=1
@@ -163,30 +157,22 @@ _DECODE_MAX_EXPERTS_PER_RANK = 256
 _DECODE_PHASED_DEFAULT_THRESHOLD = 256
 _DECODE_PHASED_DEFAULT_MAX_CAP = 256
 _DECODE_PHASED_WARNED = set()
-_DECODE_INTERLEAVE = os.getenv("MEGAMOE_W8A8_DECODE_INTERLEAVE") == "1"
+_WEIGHT_INTERLEAVE = os.getenv(
+    "MEGAMOE_W8A8_WEIGHT_INTERLEAVE", os.getenv("MEGAMOE_W8A8_DECODE_INTERLEAVE", "0")
+) == "1"
 _DECODE_GROUPED = os.getenv("MEGAMOE_W8A8_DECODE_GROUPED", "1") != "0"
 _DECODE_COMPACT_CARRIER = os.getenv("MEGAMOE_W8A8_DECODE_COMPACT_CARRIER") == "1"
-# Capacity hint for APIs that run before a SymmBuffer exists (notably the
-# weight packer).  SymmBuffer also refreshes it, so late callers stay in sync.
-_DECODE_PHASED_MAX_TOKENS_HINT: Optional[int] = None
-
 
 def set_megamoe_w8a8_decode_opt_max_tokens(num_max_tokens_per_rank: Optional[int]) -> None:
-    """Record the per-rank capacity for the env-unset auto-enable decision.
+    """Compatibility hook for loaders that supply capacity before packing.
 
-    This does not change any kernel/weight decision by itself; it only gives
-    ``transform_weights_for_mega_moe`` (which has no capacity argument) the
-    same number that the SymmBuffer/launcher will use.
+    Automatic dispatch shares raw pair32 and uses the buffer capacity at
+    launch. An allocation hint does not change weight encoding or dispatch.
     """
-    global _DECODE_PHASED_MAX_TOKENS_HINT
-    _DECODE_PHASED_MAX_TOKENS_HINT = (
-        None if num_max_tokens_per_rank is None
-        else max(0, int(num_max_tokens_per_rank))
-    )
 
 
 def decode_phased_threshold() -> int:
-    """Capacity at/below which an unset MEGAMOE_W8A8_DECODE_OPT_ENABLE auto-enables."""
+    """Inclusive per-rank buffer capacity limit for automatic phased decode."""
     try:
         threshold = int(os.environ.get(
             "MEGAMOE_W8A8_DECODE_OPT_THRESHOLD",
@@ -194,34 +180,22 @@ def decode_phased_threshold() -> int:
         ))
     except ValueError:
         return _DECODE_PHASED_DEFAULT_THRESHOLD
-    return max(0, threshold)
+    return threshold if threshold >= 0 else _DECODE_PHASED_DEFAULT_THRESHOLD
 
 
 def decode_phased_build_enabled(
     num_max_tokens_per_rank: Optional[int] = None,
+    *,
+    use_decode_phased: bool = False,
 ) -> bool:
-    """Resolve the decode backend's initial ON/OFF state.
+    """Whether a buffer can reserve phased workspace in this build.
 
-    - ``MEGAMOE_W8A8_DECODE_OPT_ENABLE=1`` -> ON regardless of capacity.
-    - ``MEGAMOE_W8A8_DECODE_OPT_ENABLE=0`` -> OFF regardless of capacity.
-    - unset/empty -> ON when ``num_max_tokens_per_rank`` is at/below the
-      threshold (default 256), otherwise OFF.
-
-    ``num_max_tokens_per_rank=None`` uses the process-wide hint recorded by
-    ``set_megamoe_w8a8_decode_opt_max_tokens`` / ``SymmBuffer``.  If no hint has been set
-    yet (for example weight packing happens before model runtime setup), the
-    documented default capacity 256 is used.
+    Both automatic and forced phased operation require the full workspace.
+    The capacity argument remains for compatibility with existing callers.
     """
     if not _C.get_mega_moe_hip_build_config().get("decode_phased", True):
         return False
-    value = os.environ.get("MEGAMOE_W8A8_DECODE_OPT_ENABLE")
-    if value is not None and value.strip() != "":
-        return value.strip() == "1"
-    if num_max_tokens_per_rank is None:
-        num_max_tokens_per_rank = _DECODE_PHASED_MAX_TOKENS_HINT
-    if num_max_tokens_per_rank is None:
-        num_max_tokens_per_rank = _DECODE_PHASED_DEFAULT_THRESHOLD
-    return int(num_max_tokens_per_rank) <= decode_phased_threshold()
+    return use_decode_phased or os.getenv("MEGAMOE_W8A8_DECODE_OPT_ENABLE", "") in ("", "1")
 
 
 def decode_phased_max_cap() -> int:
@@ -239,15 +213,11 @@ def decode_enabled_for_config(
     hidden: int,
     intermediate_hidden: int,
     num_ranks: int,
+    *,
+    use_decode_phased: bool = False,
 ) -> bool:
-    """Single source of truth for "does this config use the decode backend?".
-
-    Mirrors the runtime predicate in mega_moe.cu (`use_decode_phased`); keep
-    both in sync.  The initial ON/OFF state comes from the env/capacity
-    threshold, then the shape/topology checks below decide whether a compiled
-    decode instance is actually available.
-    """
-    if not decode_phased_build_enabled(num_max_tokens_per_rank):
+    """Whether this shape and topology can use a phased-capable buffer."""
+    if not decode_phased_build_enabled(num_max_tokens_per_rank, use_decode_phased=use_decode_phased):
         return False
     if num_ranks <= 0 or num_experts % num_ranks != 0:
         return False
@@ -276,7 +246,7 @@ def _warn_decode_capacity(num_max_tokens_per_rank: int) -> None:
         f"DG_MEGA_DECODE_MAX_CAP={max_cap}: the decode phased kernel is tuned "
         f"for small token counts, so throughput may be lower than the unified "
         f"path at this capacity (set MEGAMOE_W8A8_DECODE_OPT_ENABLE=0 to use the "
-        f"unified LL/HT flow, lower MEGAMOE_W8A8_DECODE_OPT_THRESHOLD, or raise "
+        f"unified LL/HT flow or raise "
         f"DG_MEGA_DECODE_MAX_CAP to silence this warning).",
         flush=True,
     )
@@ -290,16 +260,15 @@ def _weight_shape_is_decode_capable(l1_weights, l2_weights) -> bool:
     acceptable because the launcher falls back to the generic <0,0> decode
     kernel when it does not match a specialized <experts_per_rank, ranks>.
     """
-    if l1_weights.dim() < 3 or l2_weights.dim() < 3:
+    if l1_weights.dim() != 3 or l2_weights.dim() != 3:
         return False
-    experts_per_rank = int(l1_weights.size(0))
-    if experts_per_rank <= 0 or experts_per_rank > _DECODE_MAX_EXPERTS_PER_RANK:
+    experts, channels, hidden = l1_weights.shape
+    if not 0 < experts <= _DECODE_MAX_EXPERTS_PER_RANK:
         return False
-    hidden = int(l1_weights.numel()) // experts_per_rank // (2 * int(l2_weights.size(-1)))
-    intermediate_hidden = int(l2_weights.size(-1))
-    return (hidden, intermediate_hidden) in {
-        (h, ih) for (_topk, h, ih) in _DECODE_PHASED_SHAPES
-    }
+    return any(
+        (channels, hidden) == (2 * ih, h) and l2_weights.shape == (experts, h, ih)
+        for _, h, ih in _DECODE_PHASED_SHAPES
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -579,30 +548,27 @@ class SymmBuffer:
         self.num_topk = num_topk
         self.hidden = hidden
         self.intermediate_hidden = intermediate_hidden
-        # Keep the weight packer (which has no capacity argument) aligned with
-        # this buffer before it makes its own pair32/w6 decision.
-        set_megamoe_w8a8_decode_opt_max_tokens(num_max_tokens_per_rank)
         self.cuda_graph_max_tokens_per_rank = int(
             cuda_graph_max_tokens_per_rank
             if cuda_graph_max_tokens_per_rank is not None
             else num_max_tokens_per_rank
         )
 
-        # Decode backend flag: env + capacity threshold (no API parameter).
-        # decode=True appends the decode-only fields (route table + BF16 L1
-        # activation handoff + single-scale L2 SF) at the tail of the local
-        # buffer; decode=False allocates exactly what the unified LL/HT flow
-        # needs.  DG_MEGA_DECODE_MAX_CAP is only an advisory warning bound; it
-        # does not switch backends after the weights have been packed.
-        self.decode = decode_enabled_for_config(
+        # A shared buffer has one full L1 pool and a phased-only tail.
+        # self.decode describes its layout, independent of the next launch.
+        phased_capable = mode == "w8a8" and decode_enabled_for_config(
             num_experts=num_experts,
             num_max_tokens_per_rank=num_max_tokens_per_rank,
             num_topk=num_topk,
             hidden=hidden,
             intermediate_hidden=intermediate_hidden,
             num_ranks=group.size(),
+            use_decode_phased=True,
         )
-        if self.decode:
+        self.decode = phased_capable and decode_phased_build_enabled()
+        self._phased_layout = None
+        self._phased_local = None
+        if self.decode and os.getenv("MEGAMOE_W8A8_DECODE_OPT_ENABLE") == "1":
             _warn_decode_capacity(num_max_tokens_per_rank)
 
         # On gfx938 with W4A8 MLS enabled, allocate only the compact 2-slot P2P
@@ -626,7 +592,7 @@ class SymmBuffer:
                 intermediate_hidden,
             )
         else:
-            ipc_bytes, local_bytes, slice_fn = _C.get_symm_buffer_size_for_mega_moe(
+            layout_args = (
                 group.size(),
                 num_experts,
                 num_max_tokens_per_rank,
@@ -635,8 +601,14 @@ class SymmBuffer:
                 intermediate_hidden,
                 use_fp8_dispatch,
                 activation,
-                self.decode,
             )
+            ipc_bytes, local_bytes, slice_fn = _C.get_symm_buffer_size_for_mega_moe(*layout_args, self.decode)
+            if phased_capable and not self.decode:
+                # An explicit override can arrive after a unified-only buffer
+                # was created. Peer mappings cannot grow, so reserve packet
+                # slots now and defer the private non-ring pool until needed.
+                ipc_bytes, size, views = _C.get_symm_buffer_size_for_mega_moe(*layout_args, True)
+                self._phased_layout = (size, views)
 
         print(f"[rank {group.rank()}] SymmBuffer {peer_memory_mode}: "
               f"{ipc_bytes / 1024 / 1024:.2f} MB "
@@ -741,6 +713,33 @@ class SymmBuffer:
                 from ._w4a8_hang_fix import W4A8HangFix
                 self._w4a8_hang_fix = W4A8HangFix(self, _C)
 
+    def clean_unified_buffer(self) -> None:
+        """Optionally reset local queue metadata on a shared W8A8 buffer.
+
+        Phased and unified kernels restore their own queues. Switching between
+        them, including during graph replay, needs no explicit reset. This
+        compatibility operation runs on the current stream and leaves token
+        and IPC data intact. Order it after any previous use of the buffer.
+        """
+        if not self.decode or self.local_buffer is None:
+            raise RuntimeError("clean_unified_buffer requires a live shared W8A8 buffer")
+        _C._clean_unified_buffer(self.local_buffer, self.group.size(), self.num_experts,
+                                 self.num_max_tokens_per_rank, self.num_topk)
+
+    def _phased_override_buffer(self, rows: int) -> torch.Tensor:
+        """Handle a per-call override on a buffer built with global decode off."""
+        if self._phased_layout is None:
+            raise ValueError("use_decode_phased=True requires a phased-capable W8A8 build and shape")
+        if self._phased_local is None:
+            size, views = self._phased_layout
+            local = self.local_buffer.new_zeros((size,))
+            self._phased_local = local, views(self.buffer, local)[3]
+        local, topk_weights = self._phased_local
+        # x, scales and indices live in the same IPC storage. Only topk
+        # weights reside at a layout-dependent offset in the local pool.
+        topk_weights[:rows].copy_(self.topk_weights[:rows])
+        return local
+
     def destroy(self):
         mls = getattr(self, "_w4a8_mls", None)
         if mls is not None:
@@ -783,6 +782,7 @@ class SymmBuffer:
         self.handle = None
         self.buffer = None
         self.local_buffer = None
+        self._phased_local = None
         self.group = None
 
     def __del__(self):
@@ -1032,26 +1032,19 @@ def transform_weights_for_mega_moe(
 ) -> Tuple:
     """Transform quantized weights into the MegaMoE kernel layout.
 
-    By default the SymmBuffer selection determines the weight layout:
+    FP8 V4.1 and Step5 weights use the same 7D pair32 layout for unified
+    LL/HT and phased decode. The standard representation is
+    [E, K/64, N/32, 2, 4, 16, 16]. Gate and up channels stay in separate
+    halves with their original scales. Automatic mode always uses raw FP8.
 
-      decode selected (explicit MEGAMOE_W8A8_DECODE_OPT_ENABLE=1, or auto when the
-        recorded capacity is <= threshold) and this model shape has a compiled
-        decode instance -> 7D pair32 [E, K/64, N/32, 2, 4, 16, 16] with the
-        gate/up halves SEPARATED (what the decode phased tile consumes).
-      otherwise          -> Marlin w6 [E, K/64, N/16, 4, 16, 16].
+    Other unified shapes retain W6 [E, K/64, N/16, 4, 16, 16], with a
+    trailing singleton for same-lane L1. INT8 uses pair32 only for phased
+    decode when explicitly enabled.
 
-    The capacity hint comes from ``set_megamoe_w8a8_decode_opt_max_tokens`` (or a
-    SymmBuffer that was created first). Without a hint, FP8 assumes a capacity
-    of 256, and INT8 retains W6 unless decode is explicitly enabled.
-
-    FP8 unified L1 uses the weight layout compiled for its shape. The
-    same-lane layout interleaves 16 gate/up channels and carries a trailing
-    singleton layout tag. L2 uses ordinary w6.
-
-    Setting ``MEGAMOE_W8A8_DECODE_INTERLEAVE=1`` before import
+    Setting ``MEGAMOE_W8A8_WEIGHT_INTERLEAVE=1`` before import
     interleaves V4.1 weights across experts for any supported local expert
     count. This requires fixed placement after packing.
-    Do not swap individual experts after packing. By default the encoder
+    Do not swap individual experts after packing. For phased decode the encoder
     checks both matrices for exact local FP8 tables. Matching layers use
     [E, K/64, N/32, 8, 1, 16, 16] or [E, K/64, N/32, 1, 8, 16, 16]
     (outside the six-bit palette) when adjacent K16 fragments need separate
@@ -1061,7 +1054,11 @@ def transform_weights_for_mega_moe(
     17/32 of this storage and reconstructs the original bytes before MMAC.
     Set ``MEGAMOE_W8A8_DECODE_GROUPED=0`` to skip this check and use the
     regular interleaved format [E, K/64, N/32, 4, 2, 16, 16], also used
-    if either matrix fails. Six-bit eligibility is checked separately.
+    for unified execution and if either matrix fails. Six-bit eligibility
+    is checked separately. For one pack shared across both backends, set
+    MEGAMOE_W8A8_DECODE_GROUPED=0 and leave compact storage off.
+    Only explicit phased decode (``MEGAMOE_W8A8_DECODE_OPT_ENABLE=1``)
+    permits grouped or compact encodings.
 
     Setting ``MEGAMOE_W8A8_DECODE_COMPACT_CARRIER=1`` before import lets FP8
     phased decode store a lossless compact payload inside the original pair32
@@ -1073,7 +1070,8 @@ def transform_weights_for_mega_moe(
     Args:
       l1_weights: [E, 2*ih, K] FP8/INT8, bare or ``(weight, scale)`` tuple.
       l2_weights: [E, hidden, ih] FP8/INT8, bare or ``(weight, scale)`` tuple.
-      l1_gate_up_same_lane: optional assertion of the compiled FP8 layout.
+      l1_gate_up_same_lane: optional assertion for unified layouts.
+        Pair32 tiles map gate/up to the same lane internally.
 
     ``mode="w4a8"`` switches to the W4A8 pack (u4 -> HIPC N32, no Marlin w6)
     and returns the same ``((w, sf), (w, sf))`` shape.
@@ -1167,17 +1165,14 @@ def transform_weights_for_mega_moe(
         l2_weights, l2_sf = l2_weights
 
     is_int8 = l1_weights.dtype == torch.int8
-    has_capacity = not is_int8 or _DECODE_PHASED_MAX_TOKENS_HINT is not None
-    force_decode = os.environ.get("MEGAMOE_W8A8_DECODE_OPT_ENABLE", "").strip() == "1"
-    use_decode_pack = (
-        (has_capacity or force_decode)
-        and decode_phased_build_enabled()
-        and _weight_shape_is_decode_capable(l1_weights, l2_weights)
-    )
-
     fp8_weights = l1_weights.dtype == torch.float8_e4m3fn and l2_weights.dtype == torch.float8_e4m3fn
+    # INT8 pair32 and compressed FP8 layouts require phased on every call.
+    force_decode = os.getenv("MEGAMOE_W8A8_DECODE_OPT_ENABLE") == "1"
+    pair32_shape = _weight_shape_is_decode_capable(l1_weights, l2_weights)
+    decode_pack = pair32_shape and force_decode and decode_phased_build_enabled()
+    use_pair32 = (fp8_weights and pair32_shape) or (is_int8 and decode_pack)
     can_pack_same_lane = getattr(_C, "_can_pack_fp8_unified_same_lane", None)
-    if fp8_weights and not use_decode_pack and can_pack_same_lane is not None:
+    if fp8_weights and not decode_pack and can_pack_same_lane is not None:
         compiled_same_lane = can_pack_same_lane(l1_weights.size(1), l1_weights.size(2))
         if l1_gate_up_same_lane is not None and l1_gate_up_same_lane != compiled_same_lane:
             raise ValueError(
@@ -1191,17 +1186,19 @@ def transform_weights_for_mega_moe(
     if l1_gate_up_same_lane:
         if not fp8_weights:
             raise ValueError("same-lane gate/up requires FP8 weights")
-        if use_decode_pack:
-            raise ValueError("same-lane gate/up requires the unified LL/HT path. Disable phased decode before packing.")
         if l1_weights.size(1) % 256 != 0 or l1_weights.size(2) % 64 != 0:
             raise ValueError("same-lane gate/up requires L1 compatible with 256-column LL tiles and K64 packing")
 
-    if use_decode_pack:
-        # The decode tile consumes separated gate/up halves, so the weights and
-        # their per-channel scales are packed as-is (NO granularity-8
-        # interleave -- that is a w6-only convention).
+    if use_pair32:
+        # Keep the original scale order for both kernels. Pairing is done
+        # while reading B, so no gate/up interleave is needed on input.
         from deepgemm.group_gemm_weight_pack import pack_fp8_weight_pair32, pack_i8_weight_pair32
-        grouped = _try_grouped_decode(l1_weights, l2_weights) if fp8_weights else None
+        if l1_sf is not None:
+            l1_sf = l1_sf.contiguous()
+        if l2_sf is not None:
+            l2_sf = l2_sf.contiguous()
+        encode = fp8_weights and decode_pack
+        grouped = _try_grouped_decode(l1_weights, l2_weights) if encode else None
         if grouped is not None:
             # Keep the full parameter shape for the model loader. The compact
             # view and original-byte view read the same signed indices.
@@ -1213,27 +1210,35 @@ def transform_weights_for_mega_moe(
                 return grouped
             return (grouped[0], l1_sf), (grouped[1], l2_sf)
 
-        pack = pack_i8_weight_pair32 if is_int8 else pack_fp8_weight_pair32
-        l1_packed = pack(l1_weights.contiguous().clone())
-        l2_packed = pack(l2_weights.contiguous().clone())
-        interleave_raw = fp8_weights and _DECODE_INTERLEAVE and _can_interleave_decode(l1_packed, l2_packed)
-        if _DECODE_COMPACT_CARRIER and not is_int8:
-            compact_l1, compact_l2 = _compact_pair32(l1_packed, l2_packed, interleave_raw)
+        compact = _DECODE_COMPACT_CARRIER and encode
+        interleave = fp8_weights and _WEIGHT_INTERLEAVE
+        direct = fp8_weights and not compact and _can_pack_v41_raw(l1_weights, l2_weights)
+        if direct:
+            # Write the final layout without a full-size intermediate.
+            l1_packed = _C._pack_v41_pair32(l1_weights, interleave)
+            l2_packed = _C._pack_v41_pair32(l2_weights, interleave)
+        else:
+            pack = pack_i8_weight_pair32 if is_int8 else pack_fp8_weight_pair32
+            l1_packed = pack(l1_weights)
+            l2_packed = pack(l2_weights)
+            interleave = interleave and _can_interleave_decode(l1_packed, l2_packed)
+        if compact:
+            compact_l1, compact_l2 = _compact_pair32(l1_packed, l2_packed, interleave)
             if compact_l1 is not l1_packed:
                 _store_compact_decode_payload(l1_packed, compact_l1)
                 _store_compact_decode_payload(l2_packed, compact_l2)
-                interleave_raw = False
-        if interleave_raw:
-            l1_packed = _C._pack_interleaved_decode(l1_packed, False)
-            l2_packed = _C._pack_interleaved_decode(l2_packed, False)
+                interleave = False
+        if interleave:
+            if not direct:
+                l1_packed = _C._pack_interleaved_decode(l1_packed, False)
+                l2_packed = _C._pack_interleaved_decode(l2_packed, False)
             for packed in (l1_packed, l2_packed):
                 packed.untyped_storage()._deepgemm_decode_payload = (packed.numel(), tuple(packed.shape))
         if l1_sf is None and l2_sf is None:
             return l1_packed, l2_packed
         return (l1_packed, l1_sf), (l2_packed, l2_sf)
 
-    # Both FP8 and INT8 unified kernels consume w6. The generic contiguous
-    # GEMM packers produce pair32 for the phased decode layout.
+    # Legacy unified layouts use W6 and physically interleave gate/up.
     from deepgemm.m_group_gemm import pack_int8_weight_w6_ll as marlin_pack
 
     granularity = 16 if l1_gate_up_same_lane else 8
@@ -1249,16 +1254,25 @@ def transform_weights_for_mega_moe(
     return (l1_w6, l1_sf), (l2_w6, l2_sf)
 
 
+def _can_pack_v41_raw(l1: torch.Tensor, l2: torch.Tensor) -> bool:
+    return (
+        hasattr(_C, "_pack_v41_pair32")
+        and l1.shape[1:] == (4608, 5120) and l2.shape[1:] == (5120, 2304)
+        and 0 < l1.size(0) == l2.size(0) <= _DECODE_MAX_EXPERTS_PER_RANK
+        and all(w.is_cuda and w.is_contiguous() and w.data_ptr() % 16 == 0 for w in (l1, l2))
+    )
+
+
 def _try_grouped_decode(l1: torch.Tensor, l2: torch.Tensor):
     pack = getattr(_C, "_pack_grouped_decode", None)
-    if not (_DECODE_INTERLEAVE and _DECODE_GROUPED and pack is not None
+    if not (_WEIGHT_INTERLEAVE and _DECODE_GROUPED and pack is not None
             and l1.device == l2.device and l1.dim() == l2.dim() and l1.dim() in (3, 7)
             and 0 < l1.size(0) == l2.size(0) <= _DECODE_MAX_EXPERTS_PER_RANK
             and all(w.dtype == torch.float8_e4m3fn and w.is_cuda and w.is_contiguous()
                     and w.data_ptr() % 16 == 0 for w in (l1, l2))):
         return None
     if l1.dim() == 3:
-        if l1.shape[1:] != (4608, 5120) or l2.shape[1:] != (5120, 2304):
+        if not _can_pack_v41_raw(l1, l2):
             return None
     elif not (_can_interleave_decode(l1, l2) and l1.size(3) == 2):
         return None
@@ -1332,7 +1346,7 @@ def compact_fp8_decode_weights(
     placement fixed, since encoding can succeed on only some ranks.
     """
     original = l1, l2
-    if _DECODE_COMPACT_CARRIER or _DECODE_INTERLEAVE:
+    if _DECODE_COMPACT_CARRIER or _WEIGHT_INTERLEAVE:
         l1, l2 = _decode_payload(l1), _decode_payload(l2)
         compact_l1 = l1.ndim == 7 and l1.shape[-1] == 12
         compact_l2 = l2.ndim == 7 and l2.shape[-1] == 12
@@ -1358,7 +1372,7 @@ def compact_fp8_decode_weights(
 
         return shrink(pair[0]), shrink(pair[1])
 
-    interleave = _can_interleave_decode(l1, l2) and (_DECODE_INTERLEAVE or l1.size(3) == 4)
+    interleave = _can_interleave_decode(l1, l2) and (_WEIGHT_INTERLEAVE or l1.size(3) == 4)
     result = _compact_pair32(l1, l2, interleave)
     # Preserve the caller's full aliases when the encoder rejected either
     # weight, even if _decode_payload produced different views above.
@@ -1713,8 +1727,8 @@ def _wfp4a8_mega_moe(
 
 def fp8_mega_moe(
     y: torch.Tensor,                    # [num_tokens, hidden] BF16 output
-    l1_weights,                         # (w6, sf) tuple or bare w6 tensor
-    l2_weights,                         # (w6, sf) tuple or bare w6 tensor
+    l1_weights,                         # (packed, sf) tuple or bare packed tensor
+    l2_weights,                         # (packed, sf) tuple or bare packed tensor
     sym_buffer: SymmBuffer,
     activation_clamp: float = 10.0,
     fast_math: bool = True,
@@ -1726,18 +1740,16 @@ def fp8_mega_moe(
     tokens_all_ranks: int = -1,
     mode: str = "w8a8",
     clamp_after_silu: bool = False,
+    use_decode_phased: bool = False,
 ):
     """Launch fused FP8/INT8 MegaMoE (unified LL/HT entry).
 
-    NV-style single entry for all token counts: the C++ launcher picks
-    the GEMM family and block-M from the expected tokens per expert --
-    expected >= DG_MEGA_HT_EXPECTED (default 24, equivalent to the old
-    DG_MEGA_HT_THRESHOLD=192 capacity gate on the 8-rank shape) selects
-    the HT family (BM64/BM128), below selects LL (BM16/32).  Selection
-    is receiver-local: ranks may pick different families/tiles under
-    imbalanced loads. Both families use the same per-shape weight layout.
-    Pack the original weights with ``transform_weights_for_mega_moe``.
-    Same-lane FP8 L1 weights must keep the trailing singleton layout tag.
+    When phased decode is inactive, the C++ launcher picks LL or HT
+    from the expected tokens per expert (DG_MEGA_HT_EXPECTED). Selection
+    is receiver-local. Both families use the same per-shape weight layout.
+    Pass the packed tensors returned by transform_weights_for_mega_moe
+    without changing their dimensions. The trailing singleton on W6 L1
+    identifies its same-lane gate/up layout.
 
     Config-selection token source (for expected tokens/expert):
       - tokens_all_ranks >= 0: exact cross-rank token total (explicit).
@@ -1762,6 +1774,9 @@ def fp8_mega_moe(
                        Gate is upper-clamped; up is clamped symmetrically.
       clamp_after_silu: Apply the gate limit after SiLU instead of before it.
                         Supported for W8A8 FP8 pair32 decode (8, 4096, 1536).
+      use_decode_phased: Force phased W8A8 on all EP ranks for this call.
+                        False keeps environment and buffer-capacity selection.
+                        Graph capture never changes the selected backend.
       fast_math:       use fast math (expf, fast_rcp), including the
                        specialized SwiGLU path on compatible HT tiles
       is_int8:         if True, use W8A8-INT8 (int8 MMA + int8 quant);
@@ -1780,6 +1795,8 @@ def fp8_mega_moe(
                        rounding, input clamp and ``fast_math`` selection as
                        the W8A8 SwiGLU helper.
     """
+    if use_decode_phased and mode != "w8a8":
+        raise ValueError("use_decode_phased=True requires W8A8 pair32 weights")
     if clamp_after_silu and mode != "w8a8":
         raise ValueError("clamp_after_silu requires W8A8 FP8 pair32 decode")
     if mode == "w4a8":
@@ -1803,7 +1820,7 @@ def fp8_mega_moe(
         l1_weights, l1_weights_sf = l1_weights
     if isinstance(l2_weights, tuple):
         l2_weights, l2_weights_sf = l2_weights
-    if _DECODE_COMPACT_CARRIER or _DECODE_INTERLEAVE:
+    if _DECODE_COMPACT_CARRIER or _WEIGHT_INTERLEAVE:
         l1_weights = _decode_payload(l1_weights)
         l2_weights = _decode_payload(l2_weights)
     if num_experts is None:
@@ -1812,28 +1829,19 @@ def fp8_mega_moe(
         num_topk = sym_buffer.num_topk
     assert l1_weights_sf is not None and l2_weights_sf is not None, \
         "weight scales required: pass (w, sf) tuples or *_sf kwargs"
-    # The decode backend consumes the 7D pair32 packing (selected by the same
-    # capacity/env+shape predicate inside transform_weights_for_mega_moe), the
-    # unified flow the Marlin w6 packing.  A mismatch means the buffer and the
-    # weight pack saw different env/capacity/shape state -- catch it here
-    # instead of launching on garbage.
     decode_buffer = bool(getattr(sym_buffer, "decode", False))
-    pair32_weights = (l1_weights.dim() == 7 and l2_weights.dim() == 7)
-    if pair32_weights and not decode_buffer:
-        raise RuntimeError(
-            "pair32 (7D) MegaMoE weights were packed for the decode phased "
-            "kernel, but this SymmBuffer has no decode tail. Make sure "
-            "MEGAMOE_W8A8_DECODE_OPT_ENABLE / MEGAMOE_W8A8_DECODE_OPT_THRESHOLD, "
-            "num_max_tokens_per_rank and the model shape / topk / expert count "
-            "match between SymmBuffer creation and weight packing, or re-pack "
-            "with MEGAMOE_W8A8_DECODE_OPT_ENABLE=0 for the unified LL/HT path.")
-    if (not pair32_weights) and decode_buffer:
-        print("[megamoe] decode SymmBuffer with w6 (6D) weights: falling back "
-              "to the unified LL path.  If the weights were packed before the "
-              "SymmBuffer existed, call set_megamoe_w8a8_decode_opt_max_tokens() with "
-              "the same capacity beforehand (or create the SymmBuffer first).",
-              flush=True)
-    if tokens_all_ranks < 0 and _MEGA_CFG_ALLGATHER:
+    pair32_weights = l1_weights.dim() == l2_weights.dim() == 7
+    local_buffer = sym_buffer.local_buffer
+    if use_decode_phased:
+        if not pair32_weights:
+            raise ValueError("use_decode_phased=True requires pair32 weights")
+        if not decode_buffer:
+            local_buffer = sym_buffer._phased_override_buffer(y.size(0))
+            decode_buffer = True
+    elif not pair32_weights and decode_buffer and os.getenv("MEGAMOE_W8A8_DECODE_OPT_ENABLE") == "1":
+        print("[megamoe] decode SymmBuffer with W6 weights uses unified LL/HT. "
+              "Use transform_weights_for_mega_moe for pair32.", flush=True)
+    if not use_decode_phased and tokens_all_ranks < 0 and _MEGA_CFG_ALLGATHER:
         tokens_all_ranks = _gather_tokens_all_ranks(
             sym_buffer, y.size(0))
     if _MEGA_TOPK_STATS_DIR:
@@ -1850,7 +1858,7 @@ def fp8_mega_moe(
         l1_weights_sf,
         l2_weights_sf,
         sym_buffer.buffer,
-        sym_buffer.local_buffer,
+        local_buffer,
         sym_buffer.handle.buffer_ptrs,
         sym_buffer.handle.signal_ptrs,
         sym_buffer.group.rank(),
@@ -1863,6 +1871,7 @@ def fp8_mega_moe(
         tokens_all_ranks,
         decode_buffer,
         clamp_after_silu,
+        use_decode_phased,
     )
 
 

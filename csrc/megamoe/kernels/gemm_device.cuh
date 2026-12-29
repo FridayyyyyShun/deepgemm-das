@@ -20,6 +20,7 @@
 #include <hip/hip_runtime.h>
 #include <hip/hip_bf16.h>
 #include "params.h"
+#include "unified_pair32.cuh"
 #include "warp_reduce.cuh"
 #include "activation_device.cuh"  // swiglu_nv
 
@@ -61,11 +62,29 @@ template <bool I8> struct GemmCwTraits;
 template <> struct GemmCwTraits<false> { using acc_t = vec<float, 4>;   using elem_t = float; };
 template <> struct GemmCwTraits<true>  { using acc_t = vec<int32_t, 4>; using elem_t = int32_t; };
 
+// A resides in the token pool in global memory. A flat load can also
+// address LDS and forces the compiler to drain it before the lane shuffle.
+// Use a global load to overlap the following tiles with MMAC.
+template <bool Pair32>
+static __device__ __forceinline__ vec<int32_t, 4> load_ll_activation(const vec<int32_t, 4>* addr) {
+    if constexpr (Pair32) {
+        using GlobalA = const vec<int32_t, 4> __attribute__((address_space(1)));
+        return ((GlobalA*)addr)[0];
+    }
+    return *addr;
+}
+
 // MMA dispatch by accumulator type.
+template <bool Pair32 = false>
 static __device__ __forceinline__ vec<float, 4> mma_cw(
     const vec<int8_t, 8>& a, const vec<int8_t, 8>& b, vec<float, 4>& c) {
+#if defined(__gfx938__)
+    if constexpr (Pair32)
+        return __builtin_hcu_mmac_f32_16x16x32_fp8_fp8_lit_lts(a, b, c, 0, 0);
+#endif
     return mmac_(a, b, c);
 }
+template <bool Pair32 = false>
 static __device__ __forceinline__ vec<int32_t, 4> mma_cw(
     const vec<int8_t, 8>& a, const vec<int8_t, 8>& b, vec<int32_t, 4>& c) {
     return mmac_i8_(a, b, c);
@@ -333,10 +352,10 @@ template <int32_t N, int K,
           int BLOCK_M = 16, int BLOCK_N = 256, int BLOCK_K = 64,
           int WARP_N = 16, int NUM_WARPS = 4,
           int32_t PIPE_STAGE_T = 2,
-          bool kIsInt8 = false, bool kAdjacentGateUp = false>
+          bool kIsInt8 = false, bool kAdjacentGateUp = false, class Weight = UnifiedWeight<UnifiedPack::W6>>
 __device__ void gemm_channelwise_tile_silu_quant(
     const char* __restrict__ matrixA,
-    const char* __restrict__ matrixB,
+    Weight matrixB,
     const float* __restrict__ matrixA_scale,
     const float* __restrict__ matrixB_scale,
     const int32_t tile_m,
@@ -382,8 +401,9 @@ __device__ void gemm_channelwise_tile_silu_quant(
     constexpr int LD_M_COL_STRIDE = LD_ELEMENTS_PER_THREAD;
     constexpr int LD_N_ROW_STRIDE = LD_ELEMENTS_PER_THREAD;
     constexpr int LD_N_COL_STRIDE = LD_ROWS * LD_ELEMENTS_PER_THREAD;
-    constexpr int LD_M_ITERK_STRIDE = LD_COLS * LD_ELEMENTS_PER_THREAD;
-    constexpr int LD_N_ITERK_STRIDE = LD_COLS * LD_ELEMENTS_PER_THREAD * N;
+    constexpr int kStripe = Weight::ll_l1_rows;
+    static_assert(16 % kStripe == 0);
+    constexpr int LD_M_ITERK_STRIDE = LD_COLS * LD_ELEMENTS_PER_THREAD * kStripe;
 
     constexpr int32_t PIPE_STAGE = PIPE_STAGE_T;
 
@@ -406,12 +426,27 @@ __device__ void gemm_channelwise_tile_silu_quant(
     constexpr int kFragmentStride = kAdjacentGateUp ? 1 : NUM_WARPS;
     const int32_t first_frag = warp_idx * (kAdjacentGateUp ? N_REPEAT : 1);
     const int32_t warp_offset_N = first_frag * LD_ELEMENTS_PER_WARP;
-    const int32_t lane_offset_M_ = ld_row_ * LD_M_ROW_STRIDE + ld_col_ * LD_M_COL_STRIDE;
+    const int32_t lane_offset_M_ = kStripe > 1
+        ? (ld_row & -kStripe) * K + (ld_col * kStripe + ld_row % kStripe) * LD_ELEMENTS_PER_THREAD
+        : ld_row_ * LD_M_ROW_STRIDE + ld_col_ * LD_M_COL_STRIDE;
     const int32_t lane_offset_N = ld_row_N * LD_N_ROW_STRIDE + ld_col * LD_N_COL_STRIDE;
 
     const char* cur_M_base = matrixA + tile_m * BLOCK_M * K;
     const char* cur_M_warp_base = cur_M_base;
-    const char* cur_N_warp_base = matrixB + warp_offset_N;
+    constexpr bool kPlane = Weight::paired;
+    static_assert(!kPlane || kAdjacentGateUp);
+    // Give neighboring waves the even and odd channels of one N32
+    // panel. The gate and up operands still meet in the same lane.
+    const int first_column = n_blk * BLOCK_N + first_frag * MMA_N;
+    const int gate_column = Weight::gate(first_column);
+    const int pair_column = gate_column & -32;
+    const int first_offset = kPlane
+        ? unified_pair32::natural_lane<N>(matrixB, pair_column, lane_id) + (warp_idx & 1) * matrixB.template plane<N>()
+        : n_blk * LD_ELEMENTS_PER_BLOCK + warp_offset_N + lane_offset_N;
+    constexpr int fragment_bytes = Weight::interleaved ? 1024 :
+        Weight::paired ? (N / 2) * 64 : kFragmentStride * LD_ELEMENTS_PER_WARP;
+    const auto b_cursor = matrixB.template cursor<N>(gate_column);
+    const char* cur_N_warp_base = matrixB.data + first_offset + b_cursor.origin();
 
     float input_scale[M_TILES];  // per-token L1 input dequant scale
     #pragma unroll
@@ -425,11 +460,17 @@ __device__ void gemm_channelwise_tile_silu_quant(
 
     vec<float, MMA_C_REGS> weight_scale[N_REPEAT];
     for (int i = 0; i < N_REPEAT; ++i) {
-        const vec<float, MMA_C_REGS>* p_ws =
-            reinterpret_cast<const vec<float, MMA_C_REGS>*>(
-                matrixB_scale
-                + (first_frag + i * kFragmentStride) * MMA_N + ld_col * MMA_C_REGS);
-        weight_scale[i] = p_ws[0];
+        if constexpr (kPlane) {
+            const int col = pair_column + i * (N / 2) + ld_col * 8;
+            const float4 a = unified_pair32::load_scale4<float4>(matrixB_scale + col);
+            const float4 b = unified_pair32::load_scale4<float4>(matrixB_scale + col + 4);
+            weight_scale[i] = (warp_idx & 1)
+                ? vec<float, MMA_C_REGS>{a.y, a.w, b.y, b.w}
+                : vec<float, MMA_C_REGS>{a.x, a.z, b.x, b.z};
+        } else {
+            weight_scale[i] = unified_pair32::load_scale4<vec<float, MMA_C_REGS>>(
+                matrixB_scale + gate_column + i * kFragmentStride * MMA_N + ld_col * MMA_C_REGS);
+        }
     }
 
     // Software pipeline: preload PIPE_STAGE-1 iterations
@@ -439,12 +480,11 @@ __device__ void gemm_channelwise_tile_silu_quant(
         for (int m = 0; m < M_TILES; ++m) {
             const vec<int32_t, 4>* addr_a = reinterpret_cast<const vec<int32_t, 4>*>(
                 cur_M_warp_base + m * 16 * K + k * LD_M_ITERK_STRIDE + lane_offset_M_);
-            rA[k % PIPE_STAGE][m].int_arr[0] = addr_a[0];
+            rA[k % PIPE_STAGE][m].int_arr[0] = load_ll_activation<kPlane>(addr_a);
         }
         for (int n = 0; n < N_REPEAT; ++n) {
             const vec<int32_t, 4>* addr_b = reinterpret_cast<const vec<int32_t, 4>*>(
-                cur_N_warp_base + k * LD_N_ITERK_STRIDE
-                + lane_offset_N + n * kFragmentStride * LD_ELEMENTS_PER_WARP);
+                cur_N_warp_base + b_cursor(k) + n * fragment_bytes);
             rB[k % PIPE_STAGE][n].int_arr[0] = addr_b[0];
         }
     }
@@ -456,12 +496,11 @@ __device__ void gemm_channelwise_tile_silu_quant(
         for (int m = 0; m < M_TILES; ++m) {
             const vec<int32_t, 4>* addr_a = reinterpret_cast<const vec<int32_t, 4>*>(
                 cur_M_warp_base + m * 16 * K + k * LD_M_ITERK_STRIDE + lane_offset_M_);
-            rA[k % PIPE_STAGE][m].int_arr[0] = addr_a[0];
+            rA[k % PIPE_STAGE][m].int_arr[0] = load_ll_activation<kPlane>(addr_a);
         }
         for (int n = 0; n < N_REPEAT; ++n) {
             const vec<int32_t, 4>* addr_b = reinterpret_cast<const vec<int32_t, 4>*>(
-                cur_N_warp_base + k * LD_N_ITERK_STRIDE
-                + lane_offset_N + n * kFragmentStride * LD_ELEMENTS_PER_WARP);
+                cur_N_warp_base + b_cursor(k) + n * fragment_bytes);
             rB[k % PIPE_STAGE][n].int_arr[0] = addr_b[0];
         }
 
@@ -470,14 +509,16 @@ __device__ void gemm_channelwise_tile_silu_quant(
         int prev_k = k - (PIPE_STAGE - 1);
         #pragma unroll
         for (int m = 0; m < M_TILES; ++m) {
-            for (int32_t r = 0; r < 4; ++r) {
-                rA[prev_k % PIPE_STAGE][m].int_arr[0][r] =
-                    __shfl(rA[prev_k % PIPE_STAGE][m].int_arr[0][r], shfl_src_lane);
+            if constexpr (kStripe == 1) {
+                for (int32_t r = 0; r < 4; ++r) {
+                    rA[prev_k % PIPE_STAGE][m].int_arr[0][r] =
+                        __shfl(rA[prev_k % PIPE_STAGE][m].int_arr[0][r], shfl_src_lane);
+                }
             }
             for (int n = 0; n < N_REPEAT; ++n) {
-                rC[m][n] = mma_cw(rA[prev_k % PIPE_STAGE][m].int8_arr[0],
+                rC[m][n] = mma_cw<kPlane>(rA[prev_k % PIPE_STAGE][m].int8_arr[0],
                                   rB[prev_k % PIPE_STAGE][n].int8_arr[0], rC[m][n]);
-                rC[m][n] = mma_cw(rA[prev_k % PIPE_STAGE][m].int8_arr[1],
+                rC[m][n] = mma_cw<kPlane>(rA[prev_k % PIPE_STAGE][m].int8_arr[1],
                                   rB[prev_k % PIPE_STAGE][n].int8_arr[1], rC[m][n]);
             }
         }
@@ -489,14 +530,16 @@ __device__ void gemm_channelwise_tile_silu_quant(
         int prev_k = k - (PIPE_STAGE - 1);
         #pragma unroll
         for (int m = 0; m < M_TILES; ++m) {
-            for (int32_t r = 0; r < 4; ++r) {
-                rA[prev_k % PIPE_STAGE][m].int_arr[0][r] =
-                    __shfl(rA[prev_k % PIPE_STAGE][m].int_arr[0][r], shfl_src_lane);
+            if constexpr (kStripe == 1) {
+                for (int32_t r = 0; r < 4; ++r) {
+                    rA[prev_k % PIPE_STAGE][m].int_arr[0][r] =
+                        __shfl(rA[prev_k % PIPE_STAGE][m].int_arr[0][r], shfl_src_lane);
+                }
             }
             for (int n = 0; n < N_REPEAT; ++n) {
-                rC[m][n] = mma_cw(rA[prev_k % PIPE_STAGE][m].int8_arr[0],
+                rC[m][n] = mma_cw<kPlane>(rA[prev_k % PIPE_STAGE][m].int8_arr[0],
                                   rB[prev_k % PIPE_STAGE][n].int8_arr[0], rC[m][n]);
-                rC[m][n] = mma_cw(rA[prev_k % PIPE_STAGE][m].int8_arr[1],
+                rC[m][n] = mma_cw<kPlane>(rA[prev_k % PIPE_STAGE][m].int8_arr[1],
                                   rB[prev_k % PIPE_STAGE][n].int8_arr[1], rC[m][n]);
             }
         }
@@ -603,7 +646,20 @@ __device__ void gemm_channelwise_tile_silu_quant(
                     }
                 }
                 auto* dst = l2_token_out + (m_idx + row) * ih + n_blk * HALF_BN;
-                if constexpr (kAdjacentGateUp) {
+                if constexpr (kPlane) {
+                    const int col = (warp_idx / 2) * 32 + (warp_idx & 1) + ld_col * 8;
+                    auto* first = dst + col;
+                    constexpr int rows = Weight::ll_l2_rows;
+                    if constexpr (rows > 1) {
+                        const int token = m_idx + row;
+                        const int fragment = n_blk * (HALF_BN / 16) + col / 16;
+                        first = l2_token_out + (token & -rows) * ih +
+                                (fragment * rows + token % rows) * 16 + col % 16;
+                    }
+                    #pragma unroll
+                    for (int i = 0; i < MMA_C_REGS; ++i)
+                        first[i * 2] = packed >> (8 * i);
+                } else if constexpr (kAdjacentGateUp) {
                     // Each lane owns four distinct columns of its warp's output.
                     *reinterpret_cast<uint32_t*>(
                         dst + warp_idx * MMA_N + ld_col * MMA_C_REGS) = packed;
@@ -1188,10 +1244,10 @@ template <int32_t N, int K, int32_t GROUP_SIZE = 128,
           int BLOCK_M = 16, int BLOCK_N = 256, int BLOCK_K = 64,
           int WARP_N = 16, int NUM_WARPS = 4,
           int32_t PIPE_STAGE_T = 2,
-          bool kIsInt8 = false, bool kFloatOutput = false>
+          bool kIsInt8 = false, bool kFloatOutput = false, class Weight = UnifiedWeight<UnifiedPack::W6>>
 __device__ void gemm_groupwise_tile(
     const char* __restrict__ matrixA,
-    const char* __restrict__ matrixB,
+    Weight matrixB,
     const float* __restrict__ matrixB_scale,
     const int32_t tile_m,
     const int32_t tile_n,
@@ -1233,8 +1289,9 @@ __device__ void gemm_groupwise_tile(
     constexpr int LD_M_COL_STRIDE = LD_ELEMENTS_PER_THREAD;
     constexpr int LD_N_ROW_STRIDE = LD_ELEMENTS_PER_THREAD;
     constexpr int LD_N_COL_STRIDE = LD_ROWS * LD_ELEMENTS_PER_THREAD;
-    constexpr int LD_M_ITERK_STRIDE = LD_COLS * LD_ELEMENTS_PER_THREAD;
-    constexpr int LD_N_ITERK_STRIDE = LD_COLS * LD_ELEMENTS_PER_THREAD * N;
+    constexpr int kStripe = Weight::ll_l2_rows;
+    static_assert(16 % kStripe == 0);
+    constexpr int LD_M_ITERK_STRIDE = LD_COLS * LD_ELEMENTS_PER_THREAD * kStripe;
 
     constexpr int32_t PIPE_STAGE = PIPE_STAGE_T;
 
@@ -1251,24 +1308,31 @@ __device__ void gemm_groupwise_tile(
     const int32_t shfl_src_lane = (lane_id % 16) * 4 + (lane_id / 16);
 
     const int32_t warp_offset_N = warp_idx * LD_ELEMENTS_PER_WARP;
-    const int32_t lane_offset_M_ = ld_row_ * LD_M_ROW_STRIDE + ld_col_ * LD_M_COL_STRIDE;
+    const int32_t lane_offset_M_ = kStripe > 1
+        ? (ld_row & -kStripe) * K + (ld_col * kStripe + ld_row % kStripe) * LD_ELEMENTS_PER_THREAD
+        : ld_row_ * LD_M_ROW_STRIDE + ld_col_ * LD_M_COL_STRIDE;
     const int32_t lane_offset_N = ld_row_N * LD_N_ROW_STRIDE + ld_col * LD_N_COL_STRIDE;
 
     const char* cur_M_base = matrixA + tile_m * BLOCK_M * K;
-    const char* cur_N_base = matrixB + tile_n * LD_ELEMENTS_PER_BLOCK;
+    constexpr bool kPlane = Weight::paired;
+    static_assert(!kPlane || N_REPEAT == 2);
+    constexpr int fragment_cols = kPlane ? MMA_C_REGS : NUM_WARPS * MMA_N;
+    constexpr int lane_cols = kPlane ? 2 * MMA_C_REGS : MMA_C_REGS;
+    const int warp_column = warp_idx * MMA_N * (kPlane ? 2 : 1);
+    const int first_column = tile_n * BLOCK_N + warp_column;
+    const int first_offset = kPlane
+        ? unified_pair32::natural_lane<N>(matrixB, first_column, lane_id)
+        : tile_n * LD_ELEMENTS_PER_BLOCK + warp_offset_N + lane_offset_N;
+    const int fragment_bytes = kPlane ? matrixB.template plane<N>() : NUM_WARPS * LD_ELEMENTS_PER_WARP;
     const char* cur_M_warp_base = cur_M_base;
-    const char* cur_N_warp_base = cur_N_base + warp_offset_N;
-    hip_bfloat16* cur_matrixC_warp_base = MatrixC
-        + tile_m * BLOCK_M * C_stride + tile_n * BLOCK_N + warp_idx * MMA_N;
+    const auto b_cursor = matrixB.template cursor<N>(first_column);
+    const char* cur_N_warp_base = matrixB.data + first_offset + b_cursor.origin();
+    hip_bfloat16* cur_matrixC_warp_base = MatrixC + tile_m * BLOCK_M * C_stride + warp_column;
 
-    // Weight scales (per-channel, loaded once — same as channelwise)
     vec<float, MMA_C_REGS> weight_scale[N_REPEAT];
     for (int i = 0; i < N_REPEAT; ++i) {
-        const vec<float, MMA_C_REGS>* p_ws =
-            reinterpret_cast<const vec<float, MMA_C_REGS>*>(
-                matrixB_scale + tile_n * BLOCK_N
-                + (i * NUM_WARPS + warp_idx) * MMA_N + ld_col * MMA_C_REGS);
-        weight_scale[i] = p_ws[0];
+        weight_scale[i] = unified_pair32::load_scale4<vec<float, MMA_C_REGS>>(
+            matrixB_scale + first_column + i * fragment_cols + ld_col * lane_cols);
     }
 
     // Pipeline buffers (reused across groups)
@@ -1328,13 +1392,13 @@ __device__ void gemm_groupwise_tile(
         for (int m = 0; m < M_TILES; ++m) {
             const vec<int32_t, 4>* addr_a = reinterpret_cast<const vec<int32_t, 4>*>(
                 cur_M_warp_base + m * 16 * K + k * LD_M_ITERK_STRIDE + lane_offset_M_);
-            rA[k % PIPE_STAGE][m].int_arr[0] = addr_a[0];
+            rA[k % PIPE_STAGE][m].int_arr[0] = load_ll_activation<kPlane>(addr_a);
         }
         #pragma unroll
         for (int n = 0; n < N_REPEAT; ++n) {
             const vec<int32_t, 4>* addr_b = reinterpret_cast<const vec<int32_t, 4>*>(
-                cur_N_warp_base + k * LD_N_ITERK_STRIDE
-                + lane_offset_N + n * NUM_WARPS * LD_ELEMENTS_PER_WARP);
+                cur_N_warp_base + b_cursor(k)
+                + n * fragment_bytes);
             rB[k % PIPE_STAGE][n].int_arr[0] = addr_b[0];
         }
     }
@@ -1346,13 +1410,13 @@ __device__ void gemm_groupwise_tile(
         for (int m = 0; m < M_TILES; ++m) {
             const vec<int32_t, 4>* addr_a = reinterpret_cast<const vec<int32_t, 4>*>(
                 cur_M_warp_base + m * 16 * K + k * LD_M_ITERK_STRIDE + lane_offset_M_);
-            rA[k % PIPE_STAGE][m].int_arr[0] = addr_a[0];
+            rA[k % PIPE_STAGE][m].int_arr[0] = load_ll_activation<kPlane>(addr_a);
         }
         #pragma unroll
         for (int n = 0; n < N_REPEAT; ++n) {
             const vec<int32_t, 4>* addr_b = reinterpret_cast<const vec<int32_t, 4>*>(
-                cur_N_warp_base + k * LD_N_ITERK_STRIDE
-                + lane_offset_N + n * NUM_WARPS * LD_ELEMENTS_PER_WARP);
+                cur_N_warp_base + b_cursor(k)
+                + n * fragment_bytes);
             rB[k % PIPE_STAGE][n].int_arr[0] = addr_b[0];
         }
 
@@ -1364,14 +1428,16 @@ __device__ void gemm_groupwise_tile(
 
         #pragma unroll
         for (int m = 0; m < M_TILES; ++m) {
-            for (int32_t r = 0; r < 4; ++r) {
-                rA[prev_k % PIPE_STAGE][m].int_arr[0][r] =
-                    __shfl(rA[prev_k % PIPE_STAGE][m].int_arr[0][r], shfl_src_lane);
+            if constexpr (kStripe == 1) {
+                for (int32_t r = 0; r < 4; ++r) {
+                    rA[prev_k % PIPE_STAGE][m].int_arr[0][r] =
+                        __shfl(rA[prev_k % PIPE_STAGE][m].int_arr[0][r], shfl_src_lane);
+                }
             }
             for (int n = 0; n < N_REPEAT; ++n) {
-                rC[m][n] = mma_cw(rA[prev_k % PIPE_STAGE][m].int8_arr[0],
+                rC[m][n] = mma_cw<kPlane>(rA[prev_k % PIPE_STAGE][m].int8_arr[0],
                                   rB[prev_k % PIPE_STAGE][n].int8_arr[0], rC[m][n]);
-                rC[m][n] = mma_cw(rA[prev_k % PIPE_STAGE][m].int8_arr[1],
+                rC[m][n] = mma_cw<kPlane>(rA[prev_k % PIPE_STAGE][m].int8_arr[1],
                                   rB[prev_k % PIPE_STAGE][n].int8_arr[1], rC[m][n]);
             }
         }
@@ -1384,18 +1450,22 @@ __device__ void gemm_groupwise_tile(
         GROUP_BOUNDARY_HT(prev_k);
         #pragma unroll
         for (int m = 0; m < M_TILES; ++m) {
-            for (int32_t r = 0; r < 4; ++r) {
-                rA[prev_k % PIPE_STAGE][m].int_arr[0][r] =
-                    __shfl(rA[prev_k % PIPE_STAGE][m].int_arr[0][r], shfl_src_lane);
+            if constexpr (kStripe == 1) {
+                for (int32_t r = 0; r < 4; ++r) {
+                    rA[prev_k % PIPE_STAGE][m].int_arr[0][r] =
+                        __shfl(rA[prev_k % PIPE_STAGE][m].int_arr[0][r], shfl_src_lane);
+                }
             }
             for (int n = 0; n < N_REPEAT; ++n) {
-                rC[m][n] = mma_cw(rA[prev_k % PIPE_STAGE][m].int8_arr[0],
+                rC[m][n] = mma_cw<kPlane>(rA[prev_k % PIPE_STAGE][m].int8_arr[0],
                                   rB[prev_k % PIPE_STAGE][n].int8_arr[0], rC[m][n]);
-                rC[m][n] = mma_cw(rA[prev_k % PIPE_STAGE][m].int8_arr[1],
+                rC[m][n] = mma_cw<kPlane>(rA[prev_k % PIPE_STAGE][m].int8_arr[1],
                                   rB[prev_k % PIPE_STAGE][n].int8_arr[1], rC[m][n]);
             }
         }
     }
+
+    if constexpr (kPlane) unified_pair32::restore_columns<false>(rC);
 
     // Leave full-precision values in LDS for the packed return epilogue.
     #pragma unroll
@@ -1411,7 +1481,7 @@ __device__ void gemm_groupwise_tile(
                         #pragma unroll
                         for (int i = 0; i < MMA_C_REGS; ++i)
                             scaled[i] = (static_cast<float>(rC[m][n][i]) * s_last) * weight_scale[n][i];
-                        const int column = (n * NUM_WARPS + warp_idx) * MMA_N + ld_col * MMA_C_REGS;
+                        const int column = warp_column + n * fragment_cols + ld_col * lane_cols;
                         *reinterpret_cast<vec<float, MMA_C_REGS>*>(
                             float_output + row * kLLPackedRowStride + column) = scaled;
                         continue;
@@ -1425,9 +1495,9 @@ __device__ void gemm_groupwise_tile(
                     hip_bfloat16 tmp = hip_bfloat16(r_st);
                     st[i] = reinterpret_cast<unsigned short&>(tmp);
                 }
-                int32_t st_lane_offset = row * C_stride + ld_col * MMA_C_REGS;
+                int32_t st_lane_offset = row * C_stride + ld_col * lane_cols;
                 vec4_bf16* p_st = reinterpret_cast<vec4_bf16*>(
-                    cur_matrixC_warp_base + st_lane_offset + n * NUM_WARPS * MMA_N);
+                    cur_matrixC_warp_base + st_lane_offset + n * fragment_cols);
                 p_st[0] = st;
             }
         }

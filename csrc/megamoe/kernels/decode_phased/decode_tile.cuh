@@ -341,6 +341,98 @@ __device__ __forceinline__ uint16_t decode_swiglu_bits(
 
 #include "decode_stream.cuh"
 
+// One raw 32-column packet per wave. Use only the 16-row fragments with
+// live tokens. For 49-64 rows, two K64 activation buffers fit in 8 KiB
+// and both of them use the same prefetched K128 weight packet.
+template <int N, int K, int Rows, bool Interleaved, int StaticExperts>
+__device__ __forceinline__ void stream_raw_fp8(
+    F32x4 (&acc)[4][2], U32x4 lhs, U32x4 rhs, uint32_t lds, int expert, int n32, int wave, int lane) {
+    constexpr int step_k = Rows == 64 ? 64 : kStepK;
+    constexpr int lanes = step_k / 16;
+    constexpr int wave_rows = kWarpSize / lanes;
+    constexpr int fragments = Rows / 16;
+    constexpr int steps = K / kStepK;
+    static_assert(2 * Rows * step_k <= kPacketScratchBytes && steps % 2 == 0);
+    auto bank = [](int r) { return Rows == 64 ? r / 2 % 4 : r % 8; };
+    auto load_a = [&](int slot, int k) {
+        #pragma unroll
+        for (int m = 0; m < Rows; m += 4 * wave_rows) {
+            const int first = m + wave * wave_rows;
+            if (first >= Rows) continue;
+            const int r = first + lane / lanes;
+            const int offset = r * K + ((lane % lanes) ^ bank(r)) * 16;
+            const uint32_t dst = lds + (slot * Rows + first) * step_k;
+            __builtin_amdgcn_raw_buffer_load_lds(lhs,
+                (__attribute__((address_space(3))) int*)dst, 16, offset, k, 0, 0);
+        }
+    };
+    WeightPacket packets[2];
+    // Use a compiler-visible load so register moves across the two K
+    // iterations cannot consume an outstanding packet before its wait.
+    using Layout = InterleavedLayout<N, false, StaticExperts>;
+    const int lane_bytes = (Interleaved ? Layout::lane_offset(lane) : lane) * 16;
+    auto load_b = [&](int slot, int stage) {
+        const int address = Interleaved ? Layout::first(StaticExperts, expert, stage, n32) * 16
+                                        : stage * N * kStepK + n32 * 2048;
+        const int first = __builtin_amdgcn_readfirstlane(address);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int offset = Interleaved ? Layout::offset(i, StaticExperts) * 16
+                                           : (i / 2) * N * 64 + (i % 2) * 1024;
+            packets[slot].fragments[i].words = __builtin_bit_cast(
+                I32x4, load_grouped_vector(rhs, lane_bytes, first + offset, 0));
+        }
+    };
+    load_a(0, 0);
+    load_b(0, 0);
+    auto compute = [&](auto tag, int stage) {
+        constexpr int slot = decltype(tag)::value;
+        __builtin_amdgcn_sched_barrier(0);
+        __builtin_amdgcn_s_waitcnt(0x0f70);  // vmcnt(0)
+        tile_barrier();
+        if constexpr (Rows == 64) load_a(1, stage * kStepK + 64);
+        if (stage + 1 < steps) {
+            if constexpr (Rows < 64) load_a(1 - slot, (stage + 1) * kStepK);
+            load_b(1 - slot, stage + 1);
+        }
+        #pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            if constexpr (Rows == 64) {
+                if (p == 1) {
+                    wait_global();
+                    tile_barrier();
+                    if (stage + 1 < steps) load_a(0, (stage + 1) * kStepK);
+                }
+            }
+            const int r = lane % 16;
+            const int index = (Rows == 64 ? p : slot) * Rows + r;
+            const int base = lds + index * step_k + (((lane / 16 + p * 4) % lanes) ^ bank(r)) * 16;
+            Fragment a[fragments];
+            #pragma unroll
+            for (int m = 0; m < fragments; ++m)
+                asm volatile("ds_read_b128 %0, %1 offset:%c2" : "=v"(a[m].words)
+                             : "v"(base), "n"(m * 16 * step_k) : "memory");
+            asm volatile("s_waitcnt lgkmcnt(0)" ::: "memory");
+            #pragma unroll
+            for (int part = 0; part < 2; ++part) {
+                #pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    #pragma unroll
+                    for (int m = 0; m < fragments; ++m)
+                        acc[m][j] = __builtin_hcu_mmac_f32_16x16x32_fp8_fp8_lit_lts(
+                            a[m].halves[part], packets[slot].fragments[2 * p + j].halves[part], acc[m][j], 0, 0);
+                }
+            }
+        }
+    };
+    #pragma unroll 1
+    for (int s = 0; s < steps; s += 2) {
+        compute(std::integral_constant<int, 0>{}, s);
+        compute(std::integral_constant<int, 1>{}, s + 1);
+    }
+    tile_barrier();
+}
+
 // Shuffle 16-byte vectors within each 128-byte row segment. The same
 // involution maps both the MMAC output and the packed peer writer to LDS.
 __device__ __forceinline__ int scatter_slot(int vector, int row) {
@@ -358,16 +450,17 @@ template <int N, int K, int Columns, bool GateUp, bool PeerStore = false, int Wa
           bool WaveLocalA = false, bool SplitK = false, bool ClampAfterSiLU = false,
           int ScaleStride = 1, int Rows = 16, bool IsInt8 = false, bool Compact = false,
           bool Interleaved = false, bool PrivateA = false, int StaticExperts = 0,
-          bool Grouped = false, bool Stream = false, bool Striped = false>
+          bool Grouped = false, bool Stream = false, bool Striped = false, bool RawDirect = false>
 __device__ __forceinline__ void tile(
     const char* matrix_a, const float* a_scale, const char* matrix_b, const float* b_scale,
     int column_base, int valid_rows, hip_bfloat16* scratch, uint16_t* activation,
     const uintptr_t* peer_rows, float clamp, bool fast_math, int expert = 0, int experts = 1) {
     static_assert(Columns == 128 || Columns == 256 || Columns == 512 || Columns == 1024);
     static_assert(Waves == 4 || Waves == 8 || Waves == 16);
-    constexpr bool packet_grid = Grouped && Rows == kPacketRows && Waves == 4;
+    constexpr bool packet_grid = Rows == kPacketRows && Waves == 4;
     static_assert(Rows == 16 || Rows == 32 || Rows == 48 || packet_grid);
-    static_assert(!packet_grid || (!GateUp && N == 5120 && K == 2304 && Columns == 128));
+    static_assert(!packet_grid || (Columns == 128 && !IsInt8 && !Compact &&
+                  (GateUp ? (!Grouped && N == 4608 && K == 5120) : (N == 5120 && K == 2304))));
     static_assert(Rows == 16 || !WaveLocalA, "Multi-fragment tile only supports staged LDS A");
     static_assert(Rows == 16 || !SplitK, "Multi-fragment tile does not support SplitK");
     static_assert(K % (2 * kStepK) == 0);
@@ -398,6 +491,7 @@ __device__ __forceinline__ void tile(
     // Match the two gate/up pairs in each consecutive four-panel group.
     constexpr bool paired = Interleaved && Rows == 16 && GateUp && Waves == 8 && !Grouped;
     constexpr bool same_wave = Grouped && GateUp;
+    static_assert(!RawDirect || (Rows == 16 && Waves == 8 && !IsInt8 && !Compact && !Grouped && bands == 1));
     static_assert(!Grouped || Interleaved);
     static_assert(!Striped || Grouped);
     static_assert(!Stream || (Grouped && Rows == 16 && !PrivateA));
@@ -414,7 +508,7 @@ __device__ __forceinline__ void tile(
 
     // Fetch scales while the K loop streams the weight panels. Never
     // read activation scales for padding rows.
-    constexpr bool prefetch_scales = Interleaved && !Compact && (Rows == 16 || packet_grid) && bands == 1;
+    constexpr bool prefetch_scales = (RawDirect || (Interleaved && Rows == 16) || packet_grid) && !Compact && bands == 1;
     float activation_scale[row_halves]{};
     F32x4 channel_scale[bands * 2];
     auto load_activation_scales = [&]() {
@@ -436,7 +530,7 @@ __device__ __forceinline__ void tile(
             }
         }
     };
-    if constexpr (prefetch_scales && !packet_grid) load_activation_scales();
+    if constexpr (prefetch_scales && (!packet_grid || !Grouped)) load_activation_scales();
     if constexpr (prefetch_scales) load_channel_scales();
 
     constexpr bool single_prefetch = Interleaved;
@@ -490,7 +584,17 @@ __device__ __forceinline__ void tile(
                 acc[0], matrix_b, lhs, rhs, lds, valid_rows, expert, visible_experts,
                 weight_column(0) / 32, local_wave, lane);
         }
-    } else if constexpr (Interleaved && Rows == 16 && !PrivateA) {
+    } else if constexpr (packet_grid) {
+        valid_rows = __builtin_amdgcn_readfirstlane(valid_rows);
+        auto compute = [&](auto height) {
+            stream_raw_fp8<N, K, decltype(height)::value, Interleaved, StaticExperts>(
+                acc[0], lhs, rhs, lds, expert, weight_column(0) / 32, local_wave, lane);
+        };
+        if (valid_rows <= 16) compute(std::integral_constant<int, 16>{});
+        else if (valid_rows <= 32) compute(std::integral_constant<int, 32>{});
+        else if (valid_rows <= 48) compute(std::integral_constant<int, 48>{});
+        else compute(std::integral_constant<int, 64>{});
+    } else if constexpr ((Interleaved || RawDirect) && Rows == 16 && !PrivateA) {
         // Keep the next packet in flight across the CTA barrier. A third
         // slot lets the loader issue k+2 before using the current fragments.
         static_assert((Waves == 4 || Waves == 8) && !SplitK);
@@ -508,22 +612,23 @@ __device__ __forceinline__ void tile(
             }
             #pragma unroll
             for (int band = 0; band < bands; ++band)
-                load_weights<N, true, StaticExperts>(queue[id][band], rhs, s, weight_column(band) / 32, lane, expert, experts);
+                load_weights<N, Interleaved, StaticExperts>(
+                    queue[id][band], rhs, s, weight_column(band) / 32, lane, expert, experts);
         };
         using Zero = std::integral_constant<int, 0>;
         using One = std::integral_constant<int, 1>;
         using Two = std::integral_constant<int, 2>;
         issue(Zero{}, 0);
         issue(One{}, 1);
-        auto consume = [&](auto tag, int s) {
+        auto consume = [&](auto tag, int s, bool steady = false) {
             constexpr int id = decltype(tag)::value;
             __builtin_amdgcn_sched_barrier(0);
-            if (s + 1 < stages)
+            if (steady || s + 1 < stages)
                 asm volatile("s_waitcnt vmcnt(%c0)" :: "n"(pending) : "memory");
             else
                 asm volatile("s_waitcnt vmcnt(0)" ::: "memory");
             tile_barrier();
-            if (s + 2 < stages)
+            if (steady || s + 2 < stages)
                 issue(std::integral_constant<int, (id + 2) % 3>{}, s + 2);
             Fragment first, second;
             read_activations<id * activation_bytes>(a_first, a_second, first, second);
@@ -533,11 +638,29 @@ __device__ __forceinline__ void tile(
                 accumulate<true>(acc[band][0], second, queue[id][band], 1);
             }
         };
-        #pragma unroll 1
-        for (int s = 0; s < stages; s += 3) {
-            consume(Zero{}, s);
-            if (s + 1 < stages) consume(One{}, s + 1);
-            if (s + 2 < stages) consume(Two{}, s + 2);
+        // For the fixed EPLB dimensions, leave the last three or four
+        // stages outside the K loop. All earlier iterations issue k+2.
+        if constexpr (RawDirect) {
+            constexpr int end = (stages - 2) / 3 * 3;
+            #pragma unroll 1
+            for (int s = 0; s < end; s += 3) {
+                consume(Zero{}, s, true);
+                consume(One{}, s + 1, true);
+                consume(Two{}, s + 2, true);
+            }
+            constexpr int tail = stages - end;
+            static_assert(tail == 3 || tail == 4);
+            consume(Zero{}, end);
+            consume(One{}, end + 1);
+            consume(Two{}, end + 2);
+            if constexpr (tail == 4) consume(Zero{}, end + 3);
+        } else {
+            #pragma unroll 1
+            for (int s = 0; s < stages; s += 3) {
+                consume(Zero{}, s);
+                if (s + 1 < stages) consume(One{}, s + 1);
+                if (s + 2 < stages) consume(Two{}, s + 2);
+            }
         }
         tile_barrier();
     } else if constexpr (WaveLocalA) {
@@ -675,7 +798,7 @@ __device__ __forceinline__ void tile(
             }
         }
     }
-    if constexpr (packet_grid) {
+    if constexpr (packet_grid && Grouped) {
         // Avoid keeping three rows of scales live throughout both K loops.
         __builtin_amdgcn_sched_barrier(0);
         load_activation_scales();

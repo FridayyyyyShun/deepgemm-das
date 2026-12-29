@@ -50,7 +50,7 @@ __device__ __forceinline__ void quantize_l1_rows_fast_fp8(
     // Start the next two rows early and wait only for the one being packed.
     // Reading a valid row for a short final batch keeps vmcnt uniform.
     constexpr uint32_t kBatch = BatchHT ? 3 : 1;
-    static_assert(!BatchHT || (Lanes == 32 && Waves == 24 && Width == 2304 && InterleavedPairs));
+    static_assert(!BatchHT || (Lanes == 32 && Waves == 24 && Width == 2304));
     for (uint32_t start = initial_row; start < valid_rows; start += Waves * kBatch) {
         Packed storage[kBatch][vectors_per_lane];
         #pragma unroll
@@ -155,7 +155,13 @@ __device__ __forceinline__ void quantize_l1_rows_fast_fp8(
             for (uint32_t i = 0; i < vectors_per_lane; ++i) {
                 const uint32_t pk0 = cvt_pair(loaded[i][0], loaded[i][1]);
                 const uint32_t pk1 = cvt_pair(loaded[i][2], loaded[i][3]);
-                if constexpr (BatchHT) {
+                if constexpr (BatchHT && !InterleavedPairs) {
+                    // Pair32 already produced eight consecutive channels.
+                    const uint32_t off = row * Width + (i * Lanes + lane) * 8;
+                    const Vec2U32 bytes{pk0, pk1};
+                    asm volatile("global_store_dwordx2 %0, %1, %2"
+                                 :: "v"(off), "v"(bytes), "s"(output) : "memory");
+                } else if constexpr (BatchHT) {
                     // Store the two halves of a four-lane group directly in
                     // interleaved order, without exchanging data between lanes.
                     const uint32_t off = row * Width + (i * Lanes + (lane & ~3u)) * 8 + (lane & 3u) * 4;
