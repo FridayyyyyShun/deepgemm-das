@@ -1,46 +1,48 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
-// BF16 32 x 256 kernel for dense and compact output.
+// BF16 MQA logits kernels (BM in {32, 64}, BN = 256) for FP32 output.
 
 #pragma once
 #include "mqa_logits/common/dispatch_config.hpp"
 #include "mqa_logits/common/types.hpp"
 #include "mqa_logits/common/window.hpp"
 #include "mqa_logits/common/epilogue.hpp"
+#include <type_traits>
 
 namespace deepgemm::mqa::bf16 {
-using common::classify_window;
+using common::F2;
 using common::F4;
-using common::fill_empty_tile;
 using common::I4;
-using common::load_window;
-using common::output_vector_aligned;
-using common::store1;
-using common::store_logits4;
 using common::tail_rows;
 using common::TileWindow;
-using common::Window;
 
 #if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx936__) || defined(__gfx938__)
 using B4 = short __attribute__((ext_vector_type(4)));
 
-// Rebase the KV descriptor at each tile to bound the 32-bit byte offsets.
-__device__ __forceinline__ I4 make_kv_resource(const uint16_t *tile) {
+// Rebase the descriptor at each tile to bound 32-bit byte offsets.
+__device__ __forceinline__ I4 make_kv_resource(const void *tile) {
     const uint64_t address = reinterpret_cast<uint64_t>(tile);
-    return {static_cast<int>(address), static_cast<int>(address >> 32),
+    return {static_cast<int>(__builtin_hcu_readfirstlane(static_cast<uint32_t>(address))),
+            static_cast<int>(__builtin_hcu_readfirstlane(static_cast<uint32_t>(address >> 32))),
             -1, 0x00020000};
 }
+
 __device__ __forceinline__ I4 load_kv4(I4 resource, int byte_offset) {
-    return __builtin_amdgcn_buffer_load_dwordx4(resource, 0, byte_offset, false, true);
+#if defined(__gfx936__)
+    // Neighboring M tiles reuse K, so use the default cache policy on gfx936.
+    constexpr bool slc = false;
+#else
+    constexpr bool slc = true;
+#endif
+    return __builtin_hcu_buffer_load_dwordx4(resource, 0, byte_offset, false, slc);
 }
 
 __device__ __forceinline__ void mmac_bf16(const B4 &a, const B4 &b, F4 &c) {
 #if defined(__gfx936__) || defined(__gfx938__)
     c = __builtin_hcu_mmac_f32_16x16x16_bf16(a, b, c);
 #endif
-    return;
 }
-// Keep the independent zero-C input; let aicc allocate and schedule the builtin result.
+
 __device__ __forceinline__ F4 mmac_first(const B4 &a, const B4 &b, const F4 &zero) {
     F4 result = zero;
 #if defined(__gfx936__) || defined(__gfx938__)
@@ -48,313 +50,284 @@ __device__ __forceinline__ F4 mmac_first(const B4 &a, const B4 &b, const F4 &zer
 #endif
     return result;
 }
-// An ordered comparison clamps negative values while preserving NaNs.
-// Keep this in compiler-visible code so MMAC consumer waits are scheduled.
-__device__ __forceinline__ float relu(float x) {
-    return x < 0.f ? 0.f : x;
-}
 
-// Requires NaN-free values; the integer clamp normalizes -0 to +0.
-// Pass a scalar to bit_cast: DTK miscompiles bit_cast(vector[index]).
-__device__ __forceinline__ float relu_non_nan(float x) {
-    return __builtin_bit_cast(
-        float, __builtin_elementwise_max(__builtin_bit_cast(int, x), 0));
-}
-
-__device__ __forceinline__ void weighted_sum_only(const F4 &value, float w, F4 &accum) {
-    using F2 = float __attribute__((ext_vector_type(2)));
-    accum.xy = __builtin_hcu_pk_fma_f32(value.xy, F2{w, w}, accum.xy);
-    accum.zw = __builtin_hcu_pk_fma_f32(value.zw, F2{w, w}, accum.zw);
-    return;
-}
-
-__device__ __forceinline__ void prefetch4(I4 *dst, const uint16_t *ptr, int offset, bool valid) {
-    offset *= 2; // BF16 element offset to bytes
-    using resource_t = uint32_t __attribute__((ext_vector_type(4)));
-    const uint64_t address = reinterpret_cast<uint64_t>(ptr);
-    resource_t resource = {
-        static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<uint32_t>(address))),
-        __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(address >> 32)) + 0x41000000u,
-        0x80000000u, 0x00020000u};
-    if (valid) {
-        // Q uses no explicit SLC modifier, following the measured gfx936 policy.
-        // The KV load enables SLC separately.
-        // Expose the loaded value to the compiler for dependency scheduling.
-        // The caller waits for VMEM before publishing these vectors through LDS.
-        *dst = __builtin_bit_cast(
-            I4, __builtin_amdgcn_buffer_load_dwordx4(
-                    __builtin_bit_cast(I4, resource), 0, offset, false, false));
+// In-place 2-sweep ReLU + packed FMA over K tiles of 4 floats.
+template <bool IsMX, int K>
+__device__ __forceinline__ void bf16_relu_fma_ip(F4 (&dot)[K], const F2 &w2, F4 *accum) {
+#pragma unroll
+    for (int t = 0; t < K; ++t) {
+#pragma unroll
+        for (int e = 0; e < 4; ++e)
+            dot[t][e] = common::mmac_relu<IsMX>(dot[t][e]);
     }
-    return;
+    __builtin_hcu_sched_barrier(0);
+#pragma unroll
+    for (int t = 0; t < K; ++t) {
+        accum[t].xy = __builtin_hcu_pk_fma_f32(dot[t].xy, w2, accum[t].xy);
+        accum[t].zw = __builtin_hcu_pk_fma_f32(dot[t].zw, w2, accum[t].zw);
+    }
 }
 
-// Four waves compute a 32 x 256 tile, reusing register-resident K across heads.
-template <bool Compact, bool EvenM, bool EvenN, bool CleanLogits>
-__global__ __launch_bounds__(256) void tiled(MqaBf16Params p) {
-    static_assert(!Compact || !CleanLogits);
-    // The launcher enforces the int32 dimension range.
-    p.m = int(p.m);
-    p.n = int(p.n);
-    constexpr int BM = kBlockM, BN = kBlockN;
-    const int Heads = __builtin_amdgcn_readfirstlane(int(p.h));
-    const int tid = threadIdx.x;
-    const int lane = tid % 64;
-    const int wave = __builtin_amdgcn_readfirstlane(tid / 64);
-    const int bx = blockIdx.y;
-    const int by = (blockIdx.x + blockIdx.y) % gridDim.x;
-    const int row_begin = bx * BM;
-    const int col_begin = by * BN;
-    constexpr float neg_inf = -__builtin_inff();
-    constexpr int WN = BN / 4;
-    // Final Q/weight reads complete before the same storage becomes output scratch.
-    union SharedStorage {
-        struct {
-            alignas(16) I4 q[BM / 16][4][64];
-            float weights[BM];
-        } inputs;
-        alignas(16) float output[4][16][WN];
-    };
-    __shared__ SharedStorage shared;
-    auto &q_lds = shared.inputs.q;
-    auto &weights_lds = shared.inputs.weights;
-    // Four 16-byte fragments per lane cover a 256-byte BF16 row.
-    // The low-bit permutation separates adjacent producer chunks while
-    // preserving the bank groups of the vector LDS readers.
-    const auto q_slot = [](int l, int fragment) {
-        return l ^ (2 * fragment + ((l / 16) & 1));
-    };
-    const int valid_m = EvenM ? BM : tail_rows<BM>(int64_t(p.m) - row_begin);
-    const int valid_n = EvenN ? BN : tail_rows<BN>(int64_t(p.n) - col_begin);
-    common::RowWindow cached_window;
-    TileWindow tile;
-    if constexpr (Compact) {
-        tile = common::compact_window(p, row_begin, col_begin, valid_m, valid_n, lane, cached_window);
-    } else {
-        // Only the first 32 lanes classify rows even for a complete M tile.
-        tile = classify_window<false, CleanLogits>(p, row_begin, col_begin, valid_m, valid_n, lane);
-    }
-    const bool tile_full = tile.full;
-    if (!tile.any) {
-        const int vm = valid_m;
-        const int vn = valid_n;
-        if constexpr (CleanLogits) {
-            if (EvenN || p.n % 4 == 0)
-                fill_empty_tile<4>(p.out, p.out_stride_m, row_begin, col_begin, vm, vn, wave, lane);
-            else if (p.n % 2 == 0)
-                fill_empty_tile<2>(p.out, p.out_stride_m, row_begin, col_begin, vm, vn, wave, lane);
-            else
-                fill_empty_tile<1>(p.out, p.out_stride_m, row_begin, col_begin, vm, vn, wave, lane);
-        }
+// Bijective 2D reverse-M tile swizzle for BN=256: launches heavier causal rows
+// first and improves L2 locality across adjacent M/N blocks.
+__device__ __forceinline__ void swizzle_2d(int bm, int &row_begin, int &col_begin) {
+    const int gm = int(gridDim.y);
+    const int gn = int(gridDim.x);
+    const int kGroupM = (gn <= 64) ? 16 : 4;
+    const int by = int(blockIdx.y);
+    const int gs = by & -kGroupM;
+    const int group_m = min(kGroupM, gm - gs);
+    const int t = (by - gs) * gn + int(blockIdx.x);
+    if (group_m == kGroupM) {
+        const int shift = (gn <= 64) ? 4 : 2;
+        row_begin = (gm - 1 - (gs + (t & (kGroupM - 1)))) * bm;
+        col_begin = (t >> shift) * 256;
         return;
     }
-    constexpr int NT = BN / 64, MT = BM / 16;
+    row_begin = (gm - 1 - (gs + (t % group_m))) * bm;
+    col_begin = (t / group_m) * 256;
+}
+
+// Double-buffered, branch-free BF16 MQA kernel (4 waves, BN=256, 16 KiB LDS, Occ=4):
+// - D=128: BM=32, HeadBatch=1 (8 KiB/stage)
+// - D=64 : BM=32, HeadBatch=2 (8 KiB/stage) or BM=64, HeadBatch=1 (H==1)
+// - D=32 : BM=32, HeadBatch=4 (8 KiB/stage) or BM=64, HeadBatch={1,2} (H<=2)
+template <int HeadDim, int BM, int HeadBatch, bool EvenM, bool EvenN>
+__global__ __launch_bounds__(256) void tiled_opt(MqaBf16Params p) {
+    static_assert(HeadDim == 32 || HeadDim == 64 || HeadDim == 128);
+    static_assert(BM == 32 || BM == 64);
+    static_assert(HeadBatch == 1 || HeadBatch == 2 || HeadBatch == 4);
+    constexpr int BN = 256, WN = 64, NT = 4, MT = BM / 16;
+    constexpr int Frags = HeadDim / 32;
+    constexpr int ChunksPerRow = HeadDim / 8;
+    constexpr int StageChunks = BM * HeadBatch * ChunksPerRow;
+    constexpr int Copies = (StageChunks + 255) / 256;
+    constexpr int StageBytes = StageChunks * 16;
+    constexpr int OutputBytes = 4 * 16 * WN * 4;
+    static_assert(StageChunks == 256 || StageChunks == 512, "full 256-thread utilization");
+    static_assert(2 * StageBytes <= OutputBytes, "double-buffered Q fits in 16 KiB LDS");
+
+    __shared__ __align__(16) uint8_t shared[OutputBytes];
+
+    const int seq_len = int(p.seq_len);
+    const int seq_len_kv = int(p.seq_len_kv);
+    const int Heads = __builtin_hcu_readfirstlane(int(p.num_heads));
+    const int tid = threadIdx.x;
+    const int lane = tid & 63;
+    const int wave = __builtin_hcu_readfirstlane(tid >> 6);
+    int row_begin, col_begin;
+    swizzle_2d(BM, row_begin, col_begin);
+
+    const int valid_m = EvenM ? BM : tail_rows<BM>(int64_t(seq_len) - row_begin);
+    const int valid_n = EvenN ? BN : tail_rows<BN>(int64_t(seq_len_kv) - col_begin);
+    common::RowWindow cached_window;
+    const TileWindow tile =
+        common::load_tile_window(p, row_begin, col_begin, valid_m, valid_n, lane, cached_window);
+    const bool tile_full = tile.full;
+    if (!tile.any)
+        return;
+
     const I4 kv_resource = make_kv_resource(
-        reinterpret_cast<const uint16_t *>(p.kv) + int64_t(col_begin) * 128);
-    B4 kr[NT][8];
+        reinterpret_cast<const uint16_t *>(p.kv) + int64_t(col_begin) * HeadDim);
+    B4 kr[NT][Frags * 2];
 #pragma unroll
     for (int t = 0; t < NT; ++t) {
-        const int col = col_begin + wave * (BN / 4) + t * 16 + (lane % 4 * 4 + lane % 16 / 4);
+        const int col = col_begin + wave * WN + t * 16 + (lane % 4 * 4 + lane % 16 / 4);
 #pragma unroll
-        for (int d = 0; d < 4; ++d) {
+        for (int d = 0; d < Frags; ++d) {
             I4 value = {};
-            if (EvenN || col < p.n)
-                value = load_kv4(kv_resource, (col - col_begin) * 256 + lane / 16 * 64 + d * 16);
-            // DTK miscompiles bit_cast of a vector swizzle; copy exact byte ranges.
+            if (EvenN || col < seq_len_kv)
+                value = load_kv4(kv_resource, (col - col_begin) * (HeadDim * 2) +
+                                                  (lane / 16) * (Frags * 16) + d * 16);
             __builtin_memcpy(&kr[t][d * 2], &value, 8);
-            __builtin_memcpy(&kr[t][d * 2 + 1],
-                             reinterpret_cast<const char *>(&value) + 8, 8);
+            __builtin_memcpy(&kr[t][d * 2 + 1], reinterpret_cast<const char *>(&value) + 8, 8);
         }
     }
-    F4 accum[MT][NT] = {};
-    F4 zero = {};
-    // Keep a scheduling boundary before the head loop.
-    __builtin_amdgcn_sched_barrier(0);
-    constexpr int Copies = BM * 16 / 256;
-    I4 next_q[Copies];
-    const uint16_t *q_block = reinterpret_cast<const uint16_t *>(p.q) + int64_t(row_begin) * Heads * 128;
+
+    auto q_slot = [](int l, int frag) { return l ^ (2 * frag + ((l / 16) & 1)); };
+    constexpr int SubHeadI4 = MT * Frags * 64;
+    const uint16_t *q_block =
+        reinterpret_cast<const uint16_t *>(p.q) + int64_t(row_begin) * Heads * HeadDim;
+
+    int q_src[Copies], q_dst[Copies];
 #pragma unroll
     for (int c = 0; c < Copies; ++c) {
         const int i = tid + c * 256;
-        const int row = i / 16, d = i % 16 * 8;
-        next_q[c] = {0, 0, 0, 0};
-        prefetch4(&next_q[c], q_block, row * Heads * 128 + d, EvenM || row_begin + row < p.m);
-    }
-    float next_weight = 0.f;
-    if (tid < BM && (EvenM || row_begin + tid < p.m))
-        next_weight = p.weights[int64_t(row_begin + tid) * p.weights_stride_m];
-#pragma unroll 1
-    for (int head = 0; head < Heads; ++head) {
-        __builtin_amdgcn_s_waitcnt(0);
-#pragma unroll
-        for (int c = 0; c < Copies; ++c) {
-            const int i = tid + c * 256;
-            const int row = i / 16, chunk = i % 16;
-            const int fragment = chunk % 4;
-            const int qlane = chunk / 4 * 16 + row % 16;
-            q_lds[row / 16][fragment][q_slot(qlane, fragment)] = next_q[c];
-        }
-        if (tid < BM)
-            weights_lds[tid] = next_weight;
-        __syncthreads();
-        if (head + 1 < Heads) {
-#pragma unroll
-            for (int c = 0; c < Copies; ++c) {
-                const int i = tid + c * 256;
-                const int row = i / 16, d = i % 16 * 8;
-                prefetch4(&next_q[c], q_block, (row * Heads + head + 1) * 128 + d,
-                          EvenM || row_begin + row < p.m);
-            }
-            if (tid < BM && (EvenM || row_begin + tid < p.m))
-                next_weight = p.weights[int64_t(row_begin + tid) * p.weights_stride_m + head + 1];
-        }
-        F4 dot[MT][NT];
-#pragma unroll
-        for (int fragment = 0; fragment < 4; ++fragment) {
-#pragma unroll
-            for (int r = 0; r < MT; ++r) {
-                const I4 packet = q_lds[r][fragment][q_slot(lane, fragment)];
-                B4 q[2];
-                // Copy byte ranges: DTK miscompiles bit_cast(vector.xy/zw).
-                __builtin_memcpy(&q[0], &packet, 8);
-                __builtin_memcpy(&q[1], reinterpret_cast<const char *>(&packet) + 8, 8);
-#pragma unroll
-                for (int step = 0; step < 2; ++step) {
-#pragma unroll
-                    for (int t = 0; t < NT; ++t) {
-                        if (fragment == 0 && step == 0) {
-                            dot[r][t] = mmac_first(q[step], kr[t][fragment * 2 + step], zero);
-                            __builtin_amdgcn_sched_barrier(0);
-                        } else {
-                            mmac_bf16(q[step], kr[t][fragment * 2 + step], dot[r][t]);
-                        }
-                    }
-                }
-            }
-        }
-        // Use ordered ReLU when any lane may have a NaN. Overflow or opposite
-        // infinities in the reduction can also select the ordered path.
-        F4 detect = dot[0][0];
-#pragma unroll
-        for (int r = 0; r < MT; ++r)
-#pragma unroll
-            for (int t = 0; t < NT; ++t)
-                if (r != 0 || t != 0)
-                    detect += dot[r][t];
-        using F2 = float __attribute__((ext_vector_type(2)));
-        const F2 pair = detect.xy + detect.zw;
-        const float total = pair[0] + pair[1];
-        const bool exceptional = __builtin_amdgcn_ballot_w64(__builtin_isnan(total)) != 0;
-        if (__builtin_expect(exceptional, false)) {
-#pragma unroll
-            for (int r = 0; r < MT; ++r)
-#pragma unroll
-                for (int t = 0; t < NT; ++t)
-#pragma unroll
-                    for (int e = 0; e < 4; ++e)
-                        dot[r][t][e] = relu(dot[r][t][e]);
-        } else {
-#pragma unroll
-            for (int r = 0; r < MT; ++r)
-#pragma unroll
-                for (int t = 0; t < NT; ++t)
-#pragma unroll
-                    for (int e = 0; e < 4; ++e)
-                        dot[r][t][e] = relu_non_nan(dot[r][t][e]);
-        }
-#pragma unroll
-        for (int r = 0; r < MT; ++r) {
-            const float weight = weights_lds[lane % 16 + r * 16];
-#pragma unroll
-            for (int t = 0; t < NT; ++t) {
-                weighted_sum_only(dot[r][t], weight, accum[r][t]);
-            }
-        }
-        // Publish all final Q reads before the next producer reuses LDS.
-        __syncthreads();
+        constexpr int RowChunks = HeadBatch * ChunksPerRow;
+        const int row = i / RowChunks;
+        const int rc = i % RowChunks;
+        const int sub = rc / ChunksPerRow;
+        const int chunk = rc % ChunksPerRow;
+        const int src_row = EvenM ? row : min(row, valid_m - 1);
+        const int frag = chunk % Frags;
+        const int qlane = (chunk / Frags) * 16 + (row % 16);
+        q_src[c] = (src_row * Heads + sub) * HeadDim * 2 + chunk * 16;
+        q_dst[c] = sub * SubHeadI4 + ((row / 16) * Frags + frag) * 64 + q_slot(qlane, frag);
     }
 
-    const bool vector_out = !Compact && output_vector_aligned<4>(p.out, p.out_stride_m);
-    const bool pair_out = !Compact && !EvenN && p.n % 4 == 2;
-    // Permute the key lanes as in INT8 so each accumulator owns four
-    // consecutive keys. Both LDS phases transfer aligned F4 packets.
-    constexpr int PacketsPerRow = WN / 4;
-    const auto swizzle = [](int row) {
-        return row & (PacketsPerRow - 1);
+    using WVal = std::conditional_t<HeadBatch == 4, F4,
+                                    std::conditional_t<HeadBatch == 2, F2, float>>;
+    const int w_row = EvenM ? (BM == 64 ? lane : min(lane, 31)) : min(lane, valid_m - 1);
+    const float *w_block = p.weights + int64_t(row_begin) * p.stride_weights;
+    const uint32_t w_src = uint32_t(w_row) * uint32_t(p.stride_weights) * 4u;
+    auto load_w = [&](int head) -> WVal {
+        const I4 wr = make_kv_resource(w_block + head);
+        if constexpr (HeadBatch == 4)
+            return __builtin_bit_cast(F4, __builtin_hcu_buffer_load_dwordx4(wr, 0, w_src, false, false));
+        else if constexpr (HeadBatch == 2)
+            return __builtin_bit_cast(F2, __builtin_hcu_buffer_load_dwordx2(wr, 0, w_src, false, false));
+        else
+            return __builtin_bit_cast(float, __builtin_hcu_buffer_load_dword(wr, 0, w_src, false, false));
     };
-    using LdsF4 = F4 __attribute__((address_space(3)));
-    const uint32_t lds_base = uint32_t(reinterpret_cast<uintptr_t>(&shared.output[0][0][0]));
-    auto *output = reinterpret_cast<LdsF4 *>(uintptr_t(lds_base)) +
-                   wave * 16 * PacketsPerRow;
+    auto load_q = [&](int head, I4 (&buf)[Copies]) {
+        const I4 qr = make_kv_resource(q_block + int64_t(head) * HeadDim);
 #pragma unroll
-    for (int r = 0; r < MT; ++r) {
-        const int producer_row = lane % 16;
+        for (int c = 0; c < Copies; ++c)
+            buf[c] = __builtin_bit_cast(I4, __builtin_hcu_buffer_load_dwordx4(qr, 0, q_src[c], false, false));
+    };
+    auto store_q = [&](int st, const I4 (&buf)[Copies]) {
+        I4 *dst = reinterpret_cast<I4 *>(shared + st * StageBytes);
 #pragma unroll
-        for (int t = 0; t < NT; ++t)
-            output[producer_row * PacketsPerRow +
-                   ((t * 4 + lane / 16) ^ swizzle(producer_row))] = accum[r][t];
-        __builtin_hcu_sched_barrier(0);
-        __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup");
-        __builtin_hcu_sched_barrier(0);
+        for (int c = 0; c < Copies; ++c)
+            dst[q_dst[c]] = buf[c];
+    };
+
+    I4 init_q[Copies];
+    load_q(0, init_q);
+    WVal cur_w = load_w(0);
+    store_q(0, init_q);
+    F4 accum[MT][NT] = {};
+    constexpr F4 zero = {0.f, 0.f, 0.f, 0.f};
+    __syncthreads();
+
+    F4 dot[NT];
+    F2 pend_w2 = {0.f, 0.f};
+    auto run_step = [&](auto stage_tag, auto first_tag, int head) {
+        constexpr int Stage = decltype(stage_tag)::value;
+        constexpr bool IsFirst = decltype(first_tag)::value;
+        const int next_head = (head + HeadBatch < Heads) ? (head + HeadBatch) : head;
+        I4 next_q[Copies];
+        load_q(next_head, next_q);
+        const I4 *st_ptr = reinterpret_cast<const I4 *>(shared + Stage * StageBytes);
+
 #pragma unroll
-        for (int packet = 0; packet < NT; ++packet) {
-            const int consumer_row = packet * (64 / PacketsPerRow) + lane / PacketsPerRow;
-            const int consumer_col = 4 * (lane % PacketsPerRow);
-            F4 result = output[consumer_row * PacketsPerRow +
-                               ((lane % PacketsPerRow) ^ swizzle(consumer_row))];
-            const int out_row = row_begin + r * 16 + consumer_row;
-            const int out_col = col_begin + wave * WN + consumer_col;
-            if constexpr (Compact) {
-                // All lanes in the consumer group must participate in the shuffle.
-                if (EvenM || row_begin + r * 16 + packet * (64 / PacketsPerRow) < p.m) {
-                    const auto bounds = common::compact_shuffle(
-                        cached_window, r * 16 + consumer_row, tile_full);
-                    if ((EvenM || out_row < p.m) && (EvenN || out_col < p.n))
-                        common::compact_store4(p, out_row, out_col, result, bounds, tile_full);
+        for (int sub = 0; sub < HeadBatch; ++sub) {
+            float w_lane;
+            if constexpr (HeadBatch == 1)
+                w_lane = cur_w;
+            else
+                w_lane = cur_w[sub];
+            const I4 *sub_ptr = st_ptr + sub * SubHeadI4;
+#pragma unroll
+            for (int r = 0; r < MT; ++r) {
+                I4 q_cur[Frags];
+#pragma unroll
+                for (int f = 0; f < Frags; ++f)
+                    q_cur[f] = sub_ptr[(r * Frags + f) * 64 + q_slot(lane, f)];
+                const float wr = __builtin_bit_cast(
+                    float, __builtin_amdgcn_ds_bpermute(
+                               (r * 16 + (lane & 15)) * 4, __builtin_bit_cast(int, w_lane)));
+                if (sub == HeadBatch - 1 && r == MT - 1) {
+                    store_q(Stage ^ 1, next_q);
+                    cur_w = load_w(next_head);
                 }
-            } else {
-                if ((EvenM || out_row < p.m) && (EvenN || out_col < p.n)) {
-                    Window bounds{};
-                    if constexpr (CleanLogits)
-                        if (!tile_full)
-                            bounds = load_window(p.ks, p.ke, p.n, out_row);
-                    if constexpr (CleanLogits) {
-                        if (!tile_full) {
+                if (!(IsFirst && sub == 0 && r == 0)) {
+                    const int prev_r = (r == 0) ? (MT - 1) : (r - 1);
+                    bf16_relu_fma_ip<false>(dot, pend_w2, accum[prev_r]);
+                    __builtin_hcu_sched_barrier(0);
+                }
+                pend_w2 = F2{wr, wr};
+                __builtin_hcu_sched_barrier(0);
 #pragma unroll
-                            for (int e = 0; e < 4; ++e)
-                                if (!(bounds.start <= out_col + e && out_col + e < bounds.end))
-                                    result[e] = neg_inf;
-                        }
-                    }
-                    float *dst = p.out + int64_t(out_row) * p.out_stride_m + out_col;
-                    if (EvenN || out_col + 3 < p.n) {
-                        if (pair_out) {
-                            // Keep the F4 LDS mapping and emit two contiguous F2 stores.
-                            // memcpy retains support for four-byte-aligned output views.
-                            const common::F2 first = {result[0], result[1]};
-                            const common::F2 second = {result[2], result[3]};
-                            __builtin_memcpy(dst, &first, sizeof(first));
-                            __builtin_memcpy(dst + 2, &second, sizeof(second));
-                        } else
-                            store_logits4(dst, result, vector_out);
-                    } else if (pair_out) {
-                        // N % 4 == 2 leaves exactly two columns in the final packet.
-                        const common::F2 last = {result[0], result[1]};
-                        __builtin_memcpy(dst, &last, sizeof(last));
-                    } else {
+                for (int f = 0; f < Frags; ++f) {
+                    B4 q0, q1;
+                    __builtin_memcpy(&q0, &q_cur[f], 8);
+                    __builtin_memcpy(&q1, reinterpret_cast<const char *>(&q_cur[f]) + 8, 8);
 #pragma unroll
-                        for (int e = 0; e < 4; ++e)
-                            if (out_col + e < p.n)
-                                store1(dst + e, result[e]);
+                    for (int t = 0; t < NT; ++t) {
+                        if (f == 0)
+                            dot[t] = mmac_first(q0, kr[t][0], zero);
+                        else
+                            mmac_bf16(q0, kr[t][f * 2], dot[t]);
                     }
+                    __builtin_hcu_sched_barrier(0);
+#pragma unroll
+                    for (int t = 0; t < NT; ++t)
+                        mmac_bf16(q1, kr[t][f * 2 + 1], dot[t]);
+                    __builtin_hcu_sched_barrier(0);
                 }
             }
         }
-        // Drain reads before the next M16 overwrites this wave's scratch.
-        __builtin_hcu_sched_barrier(0);
-        __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "workgroup");
-        __builtin_hcu_sched_barrier(0);
+        __syncthreads();
+    };
+
+    run_step(std::integral_constant<int, 0>{}, std::integral_constant<bool, true>{}, 0);
+    if (HeadBatch < Heads)
+        run_step(std::integral_constant<int, 1>{}, std::integral_constant<bool, false>{}, HeadBatch);
+#pragma unroll 1
+    for (int h = 2 * HeadBatch; h < Heads; h += 2 * HeadBatch) {
+        run_step(std::integral_constant<int, 0>{}, std::integral_constant<bool, false>{}, h);
+        if (h + HeadBatch < Heads)
+            run_step(std::integral_constant<int, 1>{}, std::integral_constant<bool, false>{}, h + HeadBatch);
     }
-    return;
+    bf16_relu_fma_ip<false>(dot, pend_w2, accum[MT - 1]);
+
+    constexpr int Slots = WN / 4;
+    auto swizzle = [](int row) { return row & (Slots - 1); };
+    using LdsF4 = F4 __attribute__((address_space(3)));
+    const uint32_t lds_base = uint32_t(reinterpret_cast<uintptr_t>(shared));
+    auto *output = reinterpret_cast<LdsF4 *>(uintptr_t(lds_base)) + wave * 16 * Slots;
+    auto write_output = [&](auto aligned_full_tag, int start) {
+        constexpr bool AlignedFull = decltype(aligned_full_tag)::value;
+        constexpr int RowsPerPacket = 64 / Slots;
+        const int producer_row = lane & 15;
+        const int consumer_group = lane / Slots;
+        const int out_col = col_begin + wave * WN + 4 * (lane % Slots);
+        const int64_t stride = p.stride_logits;
+        const int64_t base = (int64_t(row_begin) + consumer_group) * stride + out_col - start;
+#pragma unroll
+        for (int r = 0; r < MT; ++r) {
+#pragma unroll
+            for (int t = 0; t < NT; ++t)
+                output[producer_row * Slots + ((t * 4 + (lane >> 4)) ^ swizzle(producer_row))] =
+                    accum[r][t];
+            __builtin_hcu_sched_barrier(0);
+            __builtin_hcu_fence(__ATOMIC_ACQ_REL, "workgroup");
+            __builtin_hcu_sched_barrier(0);
+#pragma unroll
+            for (int packet = 0; packet < NT; ++packet) {
+                const int consumer_row = packet * RowsPerPacket + consumer_group;
+                const F4 result =
+                    output[consumer_row * Slots + ((lane % Slots) ^ swizzle(consumer_row))];
+                if constexpr (AlignedFull) {
+                    auto *dst = __builtin_assume_aligned(
+                        p.logits + base + (r * 16 + packet * RowsPerPacket) * stride, 16);
+                    __builtin_memcpy(dst, &result, sizeof(result));
+                } else if (EvenM || row_begin + r * 16 + packet * RowsPerPacket < seq_len) {
+                    const int out_row = row_begin + r * 16 + consumer_row;
+                    const auto bounds = common::shuffle_row_window(
+                        cached_window, r * 16 + consumer_row, tile_full);
+                    if ((EvenM || out_row < seq_len) && (EvenN || out_col < seq_len_kv))
+                        common::store_logits4(p, out_row, out_col, result, bounds, tile_full);
+                }
+            }
+            __builtin_hcu_sched_barrier(0);
+            __builtin_hcu_fence(__ATOMIC_ACQ_REL, "workgroup");
+            __builtin_hcu_sched_barrier(0);
+        }
+    };
+
+    if constexpr (EvenM && EvenN) {
+        const int start = __builtin_hcu_readfirstlane(cached_window.start);
+        const bool aligned_start = (start & 3) == 0 &&
+            __ballot(lane < BM && cached_window.start != start) == 0;
+        if (tile_full && aligned_start) {
+            write_output(std::true_type{}, start);
+            return;
+        }
+    }
+    write_output(std::false_type{}, 0);
 }
+
 #endif
 } // namespace deepgemm::mqa::bf16

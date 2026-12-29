@@ -386,25 +386,6 @@ namespace deepgemm::mega_mhc
     asm_pin();
   }
 
-  // BW1101 读取五路 RX，等待 LGKM 清零后再交出结果。
-  __device__ __forceinline__ void read_rx_lds(unsigned a0, unsigned a1, unsigned a2,
-                                              unsigned a3, unsigned a4, u32x2 &o0, u32x2 &o1,
-                                              u32x2 &o2, u32x2 &o3, u32x2 &o4)
-  {
-    asm_pin();
-    asm volatile("ds_read_b64 %0, %5\n\t"
-                 "ds_read_b64 %1, %6\n\t"
-                 "ds_read_b64 %2, %7\n\t"
-                 "ds_read_b64 %3, %8\n\t"
-                 "ds_read_b64 %4, %9\n\t"
-                 "s_waitcnt lgkmcnt(0)\n"
-                 : "=&v"(o0), "=&v"(o1), "=&v"(o2), "=&v"(o3), "=&v"(o4)
-                 : "v"(a0), "v"(a1), "v"(a2), "v"(a3), "v"(a4)
-                 : "memory");
-    asm_pin();
-  }
-
-
   // ---------------------------------------------------------------------------
   // ready relay：wait 与「就绪后的物化」放进同一个 asm，并以输出交出。
   // 输出使用 early-clobber（"=&v"），避免与输入寄存器重叠。

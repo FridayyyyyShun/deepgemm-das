@@ -9,33 +9,23 @@
 #include "mega_mhc_pack_fn.cuh"
 #include "mega_mhc_main.cuh"
 #include "mega_mhc_main_m16.cuh"
-#include "mega_mhc_main_m16_bw1101.cuh"
 #include "mega_mhc_epilogue.cuh"
 
 namespace deepgemm::mega_mhc
 {
-  // 实现在 gfx936 独立编译的多帧目标文件中。
-  void launch_gfx936_multi_frame(const MainParams &main, dim3 grid, hipStream_t stream,
-                                 bool shifted, bool full_tokens);
+  // 实现在独立编译的多帧目标文件中。
+  void launch_m16_multi_frame(const MainParams &main, dim3 grid, hipStream_t stream,
+                              bool shifted, bool full_tokens, bool grouped);
 
   // ---- 架构共用的 launch ----
 
-  // M16/H128 的 main：几何在编译期固定（每 CTA 16 个 token、128 列），
-  // kGrouped 由 host 按 split 数与设备 grid 上限选择，决定 CTA 编号与 Fn 回填排布。
-  template <int kShifted, bool kFullTokens, bool kGrouped>
-  static inline void launch_m16_main(const MainParams &main, dim3 grid_main, hipStream_t stream)
-  {
-    mega_mhc_main_m16_kernel<kShifted, kFullTokens, kGrouped>
-        <<<grid_main, kNumThreads, 0, stream>>>(main);
-  }
-
-  void launch_gfx936_m1_h64(const MainParams &main, dim3 grid, hipStream_t stream,
-                            bool shifted);
+  void launch_m1_h64(const MainParams &main, dim3 grid, hipStream_t stream,
+                     bool shifted);
 
   // 分配临时工作区前已选定 ReducePlan。
   // 此处根据计划发射对应的内核实例。
-  void launch_wide_reduce_gfx936(const ReduceParams &reduce, const ReducePlan &plan,
-                                 dim3 grid, hipStream_t stream);
+  void launch_wide_reduce(const ReduceParams &reduce, const ReducePlan &plan,
+                          dim3 grid, hipStream_t stream);
 
   // 每个分支都必须发射一个 kernel：漏发会让该 token 的输出停在调用方的初值，
   // 而不是报错。计划里出现没有实例的轮数时由 default 落到动态循环。
@@ -67,29 +57,25 @@ namespace deepgemm::mega_mhc
     }
   }
 
-  template <bool kShifted, bool kEmitFp8, bool kGfx936>
+  template <bool kEmitFp8, PartialMode kPartial>
+  static inline void launch_normal_split_h(const ReduceParams &reduce, const ReducePlan &plan,
+                                           dim3 grid, hipStream_t stream)
+  {
+    if (plan.rounds == 1)
+      mega_mhc_reduce_normal_split_h_kernel<kEmitFp8, kPartial, 1>
+          <<<grid, kWideReduceThreads, 0, stream>>>(reduce);
+    else
+      mega_mhc_reduce_normal_split_h_kernel<kEmitFp8, kPartial, 2>
+          <<<grid, kWideReduceThreads, 0, stream>>>(reduce);
+  }
+
+  template <bool kShifted, bool kEmitFp8>
   static inline void launch_reduce(const ReduceParams &reduce, const ReducePlan &plan, hipStream_t stream)
   {
     const dim3 grid(reduce.num_tokens);
-    if (plan.tile == ReduceTile::Wide)
+    if (plan.tile == ReduceTile::SplitH)
     {
-      if constexpr (kGfx936)
-      {
-        launch_wide_reduce_gfx936(reduce, plan, grid, stream);
-        return;
-      }
-      else if constexpr (!kShifted)
-      {
-        if (plan.rounds == 1)
-          launch_wide_normal<kEmitFp8, 1>(reduce, plan.partial, grid, stream);
-        else
-          launch_wide_normal<kEmitFp8, 2>(reduce, plan.partial, grid, stream);
-        return;
-      }
-    }
-    if constexpr (kShifted)
-    {
-      if (plan.tile == ReduceTile::SplitH)
+      if constexpr (kShifted)
       {
         const dim3 split_grid(grid.x, kShiftedReduceSplits + 1);
         if (plan.partial == PartialMode::Direct)
@@ -100,6 +86,23 @@ namespace deepgemm::mega_mhc
               <<<split_grid, kNumThreads, 0, stream>>>(reduce);
         return;
       }
+      else
+      {
+        const dim3 split_grid(grid.x, plan.splits);
+        if (plan.partial == PartialMode::Direct)
+          launch_normal_split_h<kEmitFp8, PartialMode::Direct>(reduce, plan, split_grid, stream);
+        else
+          launch_normal_split_h<kEmitFp8, PartialMode::Grouped>(reduce, plan, split_grid, stream);
+        return;
+      }
+    }
+    if (plan.tile == ReduceTile::Wide)
+    {
+      launch_wide_reduce(reduce, plan, grid, stream);
+      return;
+    }
+    if constexpr (kShifted)
+    {
       if (plan.tile == ReduceTile::Wave4)
       {
         const dim3 wave_grid((static_cast<uint64_t>(reduce.num_tokens) + 3) / 4);
@@ -125,57 +128,38 @@ namespace deepgemm::mega_mhc
       launch_standard_reduce<kShifted, kEmitFp8, PartialMode::Grouped>(reduce, plan, grid, stream);
   }
 
-  template <int kShifted, bool kFull, bool kSupportM16, bool kGfx938>
+  template <int kShifted, bool kFull>
   static inline void launch_main(const MainParams &main, const MainPlan &plan,
                                  hipStream_t stream)
   {
     const dim3 grid(plan.grid_x, plan.grid_y, plan.grid_z);
-    if constexpr (kGfx938)
+    if (plan.tile == MainTile::M1H64)
     {
-      if (plan.tile == MainTile::BW1101M16)
-      {
-        mega_mhc_main_m16_bw1101_kernel<><<<grid, kNumThreads, 0, stream>>>(main);
-        return;
-      }
+      launch_m1_h64(main, grid, stream, kShifted != 0);
+      return;
     }
-    if constexpr (kSupportM16)
+    if (plan.tile == MainTile::M16)
     {
-      if (plan.tile == MainTile::M1H64)
-      {
-        launch_gfx936_m1_h64(main, grid, stream, kShifted != 0);
-        return;
-      }
-      if (plan.tile == MainTile::M16)
-      {
-        if (plan.grouped)
-          launch_m16_main<kShifted, kFull, true>(main, grid, stream);
-        else if (plan.frames_per_split > 1)
-          launch_gfx936_multi_frame(main, grid, stream, kShifted != 0, kFull);
-        else
-          launch_m16_main<kShifted, kFull, false>(main, grid, stream);
-        return;
-      }
+      launch_m16_multi_frame(main, grid, stream, kShifted != 0, kFull, plan.grouped);
+      return;
     }
     mega_mhc_main_kernel<kShifted, kFull><<<grid, kNumThreads, 0, stream>>>(main);
   }
 
-  template <int kShifted, bool kSupportM16, bool kGfx938>
+  template <int kShifted>
   static inline void launch_forward(const MainParams &main, const ReduceParams &reduce,
                              const MegaMhcLaunchArgs &args, hipStream_t stream)
   {
     if (args.main.full_tokens)
-      launch_main<kShifted, true, kSupportM16, kGfx938>(main, args.main, stream);
+      launch_main<kShifted, true>(main, args.main, stream);
     else
-      launch_main<kShifted, false, kSupportM16, kGfx938>(main, args.main, stream);
+      launch_main<kShifted, false>(main, args.main, stream);
     if (args.flags & kOutputFp8Flag)
-      launch_reduce<(kShifted != 0), true, kSupportM16>(reduce, args.reduce, stream);
+      launch_reduce<(kShifted != 0), true>(reduce, args.reduce, stream);
     else
-      launch_reduce<(kShifted != 0), false, kSupportM16>(reduce, args.reduce, stream);
+      launch_reduce<(kShifted != 0), false>(reduce, args.reduce, stream);
   }
 
-  // gfx936 实例化 M16/H128，gfx938 启用 BW1101 主核与调优策略。
-  // 两个架构共享 BF16、FP8 与双输出的 reduce 分发。
-  template <bool kSupportM16 = false, bool kGfx938 = false>
   static inline void mega_mhc_launch_common(const MegaMhcLaunchArgs &a)
   {
     hipStream_t stream = reinterpret_cast<hipStream_t>(a.stream);
@@ -213,6 +197,7 @@ namespace deepgemm::mega_mhc
     reduce.num_tokens = a.num_tokens;
     reduce.hidden = a.hidden;
     reduce.num_slots = a.main.num_splits;
+    reduce.normal_split_width = a.hidden / (a.reduce.splits > 1 ? a.reduce.splits : 1);
     reduce.gemm_sf_stride1 = a.gemm_sf_stride1;
     reduce.shared_sf_block_m = a.shared_sf_block_m;
     reduce.shared_sf_stride1 = a.shared_sf_stride1;
@@ -232,8 +217,8 @@ namespace deepgemm::mega_mhc
       pack_fn_only(a);
 
     if (a.is_shifted)
-      launch_forward<1, kSupportM16, kGfx938>(main, reduce, a, stream);
+      launch_forward<1>(main, reduce, a, stream);
     else
-      launch_forward<0, kSupportM16, kGfx938>(main, reduce, a, stream);
+      launch_forward<0>(main, reduce, a, stream);
   }
 }  // namespace deepgemm::mega_mhc

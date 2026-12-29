@@ -176,10 +176,10 @@ def m_grouped_w4a8_gemm_nt_contiguous_hipc(
 
 - `a`：`(q_a, a_scale)`，`q_a` 为 `[M, K]` int8，`a_scale` 为 `[M]` 或 `[M, 1]`。
 - `b`：`(packed_weight, b_scale)`，`packed_weight` 必须使用 `pack_w4a8_moe_hipc_weight`/`pack_w4a8_contiguous_weight`生成，`b_scale` 为 `[E, N]` 或 `[E, N, 1]`。
-- `output`：输出 tensor，shape `[M, N]`，通常为 bf16/fp16。
+- `output`：输出 tensor，shape `[M, N]`，仅支持 BF16。
 - `m_indices`：shape `[M]`，dtype int32。`m_indices[i]` 表示第 `i` 行属于哪个 expert，padding 行填 `-1`。
 
-当前默认 `MODE=1006`，要求每个 expert 的连续区间按 128 行 padding，有效行在前、`m_indices=-1` 的 padding 行在后；该路径输出为 BF16。显式传入 `config={"MODE": 1002}` 可选择原实现。不要将不同 mode 的要求混用。
+默认 `MODE=1006`，兼容值 `MODE=1002` 在同一架构上调用相同的 WASP 内核。每个 expert 的行数须独立补齐到 128 的倍数，有效行在前，补齐行的 `m_indices=-1`。gfx92a 要求 N、K 分别为 256、128 的倍数，gfx936 和 gfx938 要求 N、K 分别为 512、64 的倍数。
 
 #### `m_grouped_w4a8_gemm_nt_masked_hipc`
 
@@ -310,6 +310,8 @@ def m_grouped_fp8_gemm_nt_contiguous(
 - `output`：输出 tensor，shape `[M, N]`，通常为 bf16。
 - `m_indices`：shape `[M]`，dtype int32。`m_indices[i]` 表示第 `i` 行属于哪个 expert，padding 行填 `-1`。
 - `shuffle_unique`：权重重排格式选择，默认 `1`。`1` 表示Prefill-Decode统一权重重排格式，`0` 表示Prefill-Decode非统一权重重排格式。
+
+gfx938 的 FP8 contiguous pair32 和 pair32_v2 仅支持 `MODE=1000`。每个 expert 的有效行后用 `m_indices=-1` 补齐到 256 行的倍数。N 必须是 256 的倍数，K 必须是 128 的倍数。
 
 #### `marlin_fp8_contiguous_weight`
 
@@ -769,91 +771,88 @@ def page_mqa_logits_sparse_mask_grouped_int8(
 
 来源：`op_test/test_mqa_logits.py`
 
-实现迁自 LightOp 的非分页 `mqa_logits`。Q/K 使用连续存储，支持完整输出和按窗口压缩输出。计算各 head 的 QK 点积，经 ReLU 后按 Weights 加权求和；不包含 softmax 或 value 聚合。
-
-完整输出（dense）使用 Tensor 参数。
+非分页 MQA logits 接口。Q/K 使用连续存储。每行从第 0 列开始写入该行窗口内的 logits。单侧格式输出 FP32，SM100 双侧 MXFP8 / MXFP4 格式的输出类型与 `weights` 一致，为 BF16 或 FP32。算子对各 head 的 QK 点积做 ReLU，再按 `weights` 加权求和，不包含 softmax 或 value 聚合。
 
 ```python
 def mqa_logits(
-    Q: torch.Tensor,                   # [M, H, 128]
-    K: torch.Tensor,                   # [N, 128]
-    Weights: torch.Tensor,             # [M, H] float32
-    ks: torch.Tensor,                  # [M] int32，每行窗口起点
-    ke: torch.Tensor,                  # [M] int32，每行窗口终点，不含该位置
-    kv_scale: Optional[torch.Tensor] = None,
-    clean_logit: bool = True,
-    D_out: Optional[torch.Tensor] = None,
+    q: Union[torch.Tensor, Tuple[torch.Tensor, Optional[torch.Tensor]]],   # q_fp 或 (q_fp [M, H, D] / packed MXFP4 [M, H, D/2], q_sf)
+    kv: Union[torch.Tensor, Tuple[torch.Tensor, Optional[torch.Tensor]]],  # kv_fp 或 (kv_fp [N, D] / packed FP4 [N, D/2], kv_sf)
+    weights: torch.Tensor,                            # [M, H] float32（MXFP8/MXFP4 支持 bfloat16 或 float32）
+    cu_seq_len_k_start: torch.Tensor,                 # [M] int32，每行窗口起点
+    cu_seq_len_k_end: torch.Tensor,                   # [M] int32，每行窗口终点，不含该位置
+    max_seqlen_k: int,                                # 输出逻辑宽度 W，[1, INT32_MAX] 内的非 bool 整数
+    schedule_meta: None = None,                       # 当前仅支持 None（尚未支持预调度元数据）
 ) -> torch.Tensor:
 ```
 
+接口按 Q/K dtype 以及 `q_sf` / `kv_sf` 格式分发到 BF16、INT8、FP8、BF16-Q/packed-FP4-K 或 SM100 双侧 MXFP8 / MXFP4 实现。
+
 参数：
 
-- `M` 为 query 数，`N` 为 KV token 数，均可为零；`H` 为 head 数，支持 `1/2/4/8/16/32/64/128`，head 维度固定为 `128`。
-- `Q`、`K` 的 dtype 必须相同，且按上述形状连续存储。`Weights` 为 FP32 `[M, H]`，列连续，允许行间 padding。
-- `ks`、`ke` 为连续 INT32 向量，各至少包含 `M` 个元素，表示每行的半开窗口 `[ks[m], ke[m])`。
-  起点和终点分别在设备端裁剪到 `[0, N]`；裁剪后终点不大于起点时，该行窗口为空。
-- `kv_scale` 为按 KV token 排列的 FP32 scale，传入时须连续且至少包含 `N` 个元素。各 dtype 的要求见下表。
-  量化 Q 的 scale 须由调用方提前乘入 `Weights`，接口不单独接收 Q scale。
-- `clean_logit=True` 时，完整输出中窗口外的位置填为 `-inf`；`False` 时只保证窗口内结果有效，窗口外不保证初始化或保留原值。
-- `D_out` 为可选的 FP32 输出缓冲区，仅用于完整输出。须为二维，大小至少覆盖 `[M, N]`，列步长为 `1`、行步长不小于 `N`，输出使用的区域不能与任何输入重叠。
-  传入更大的缓冲区时返回其前 `[M, N]` 区域的视图；未传入时由算子分配输出。
+- `M`（`seq_len`）是 query 数，`N`（`seq_len_kv`）是 KV token 数，均可为零。`H`（`num_heads`）是查询头数，`D`（`head_dim`）是每个头的逻辑维度。FP4 打包后最后一维为 `D/2`，`head_dim` 仍为 `D`。
+- `q` 支持直接传入 `q_fp`（等价于 `(q_fp, None)`）或二元组 `(q_fp, q_sf)`。单侧格式不接受 Q scale（传裸张量或 `q_sf=None`），INT8、FP8 的 Q scale 由调用方提前乘入 `weights`。双侧 MX 格式的 `q_sf` 为连续 `int32 [M,H]`，按 UE8M0 打包。
+- `weights` 的形状为 `[M,H]`。BF16 Q / packed FP4 K 要求连续的 FP32 权重。其他格式允许行间 padding，须满足 `stride(1) == 1` 和 `stride(0) >= H`。
+- `cu_seq_len_k_start`、`cu_seq_len_k_end`（记作 `ks`、`ke`）为连续 int32 向量，表示每行的半开窗口 `[ks[m], ke[m])`。BF16 Q / packed FP4 K 要求两个向量的长度均为 `M`，其他格式要求长度至少为 `M`。设备端将起点、终点分别裁剪到 `[0, N]`，裁剪后终点不大于起点时该行窗口为空。
+- `kv` 支持直接传入 `kv_fp`（等价于 `(kv_fp, None)`，适用于 BF16 及省略 scale 的普通 FP8）或二元组 `(kv_fp, kv_sf)`。`kv_fp` 按上述形状连续存储，各格式对 `kv_sf` 的要求见下表。缺少必需的 scale、传入不允许的 scale 或 scale 张量的格式不符合要求时，Python 接口抛出 `ValueError`。
+- `max_seqlen_k=W` 指定每行输出的逻辑宽度，接受 `[1, INT32_MAX]` 内的非 bool 整数。
+- `schedule_meta` 当前**仅支持 `None`**（传入非 `None` 会抛出 `NotImplementedError`；尚未实现与官方 `get_mqa_logits_metadata` 对应的可选预调度路径）。
+- **不兼容变更**。原 Python dense `[M,N]` 输出接口及其 `kv_scale`、`clean_logit`、`D_out` 参数已移除。原先单独传入的 `kv_scale` 改为通过 `kv=(kv_fp, kv_sf)` 传入。无 scale 的一侧可以直接传 `Tensor`。调用时须指定 `max_seqlen_k=W`，下游只读取每行的有效前缀。
 
 支持组合：
 
-| Q / K dtype | GPU 架构 | kv_scale |
-| --- | --- | --- |
-| BF16 / BF16 | gfx936、gfx938 | 必须为 `None` |
-| INT8 / INT8 | gfx936、gfx938 | 必须传入每个 KV token 的 FP32 scale |
-| FP8 E4M3FN / FP8 E4M3FN | gfx938 | 可选；未传入时按 `1` 处理 |
+| Q / K dtype | 支持的 D | 支持的 H | GPU 架构 | q_sf / kv_sf | Weights / 输出 dtype |
+| --- | --- | --- | --- | --- | --- |
+| BF16 / BF16 | 32、64、128 | 2 的幂（1..128） | gfx936、gfx938 | 均为 `None` | FP32 / FP32 |
+| INT8 / INT8 | 32、64、128 | 2 的幂（1..128） | gfx936、gfx938 | `q_sf=None`；`kv_sf` 必传连续 FP32 一维向量（至少 N 项） | FP32 / FP32 |
+| FP8 E4M3FN / FP8 E4M3FN | 32、64、128 | 2 的幂（1..128） | gfx938 | `q_sf=None`；`kv_sf` 可选连续 FP32 一维向量（至少 N 项）（缺省按 `1`） | FP32 / FP32 |
+| BF16 / packed FP4 E2M1 | 64、128 | 正整数，受缓冲区偏移限制 | gfx936、gfx938 | `q_sf=None`；`kv_sf` 打包 int32 UE8M0（低 `D/32` 字节） | FP32 / FP32 |
+| MXFP8（FP8 / FP8） | 32、64、128 | 任意 `1..128` | gfx936、gfx938 | 双侧打包 int32 UE8M0：`q_sf [M,H]`、`kv_sf [N]` | BF16 / BF16 或 FP32 / FP32 |
+| MXFP4（packed FP4 / packed FP4） | 64、128 | 任意 `1..128` | gfx936、gfx938 | 双侧打包 int32 UE8M0：`q_sf [M,H]`、`kv_sf [N]` | BF16 / BF16 或 FP32 / FP32 |
 
-所有输入及 `D_out` 须位于同一 GPU。BF16 的 Q/K 地址须 16 字节对齐，INT8/FP8 的 Q/K 地址须 4 字节对齐；其余张量地址须 4 字节对齐。
-接口使用当前 PyTorch stream 异步执行，支持 Graph 捕获和回放；回放时读取设备上当前的 `ks`、`ke`。
+所有输入须位于同一 GPU。BF16 的 Q/K 地址须 16 字节对齐，INT8/FP8/BF16-FP4/MX 的 Q/K 与 scale 地址须 4 字节对齐；BF16 `weights` 须 2 字节对齐，其余张量地址须 4 字节对齐。
+接口使用当前 PyTorch stream 异步执行，无主机同步，支持 Graph 捕获和回放；回放时读取设备上当前的 `ks`、`ke`。
 
-返回 FP32 `[M, N]`，每列对应原始 KV 序列中的同一位置。
-
-计算语义（Q/K 使用实际存储值；`scale[n]` 为 `kv_scale[n]`，未传入时为 `1`）：
+对每个有效位置，先对每个 head 的点积做 ReLU，再按 `weights` 加权求和。普通 INT8 和 FP8 使用每个 key 的 `scale[n]`，FP8 未传入时按 1 计算。BF16 和 BF16 Q / packed FP4 K 的 `scale[n]` 为 1，后者在计算点积前先按每 32 个通道的 UE8M0 scale 还原 K。双侧 MX 格式对 Q 和 K 分别应用组内 scale，最后将结果转换为输出 dtype。
 
 ```text
 s[m] = min(max(ks[m], 0), N)
 e[m] = min(max(ke[m], 0), N)
-logits[m, n] = sum_h(Weights[m, h] * max(dot(Q[m, h, :], K[n, :]), 0)) * scale[n]
-有效位置：s[m] <= n < e[m]
-其余位置：-inf（clean_logit=True）
+L[m] = max(e[m] - s[m], 0)
+# BF16、BF16 × FP4、INT8 和普通 FP8
+logits[m, j] = sum_h(weights[m, h] * fmax(dot(Q[m, h, :], K[s[m] + j, :]), 0)) * scale[s[m] + j]
+# MXFP8 / MXFP4 格式（g = 0 .. D/32 - 1）：
+dot_mx(m, h, n) = sum_g(dot(Q_g, K_g) * 2^(q_e[m, h, g] - 127) * 2^(k_e[n, g] - 127))
+logits[m, j] = cast_out(sum_h(weights[m, h] * relu_mx(dot_mx(m, h, s[m] + j))))
+有效位置：0 <= j < L[m]
 ```
+
+普通格式的 `fmax` 将当前 head 的 NaN 点积映射为 0。双侧 MX 的 `relu_mx` 保留 NaN。两者都保留 `+Inf`，并把 `-Inf` 映射为 0。权重和普通 INT8 / FP8 的逐 key 浮点 scale 在 ReLU 之后参与计算，产生的 NaN 会传播到相应输出。UE8M0 的有效组尺度为 `0xFF` 时，该组解码为 NaN。未使用的高字节不参与计算。
+
+- 输出形状为 `[M,W]`，行步长按 1024 字节对齐。FP32 为 `ceil(W/256)*256` 个元素，BF16 为 `ceil(W/512)*512` 个元素。下游算子须使用实际的 `stride(0)`。
+- 调用方必须保证 `W >= L[m]` 对所有行成立。接口不会在主机端读取窗口来检查容量，Graph 回放时也须满足该约束。
+- 输出由算子分配，有效前缀 `0 <= j < L[m]` 之后的区域不做填充，内容未指定。
+- 调用 `topk` 前先将无效尾部掩码为 `-inf`。对每个有效的局部列号 `j`，用 `s[m] + j` 还原全局 key 下标。例如 `ks=3`、`ke=5`、`N=8`、`W=4` 时，只有前两列有效，分别对应 key 3 和 4。若该行可用的 key 少于请求的数量，须丢弃无效位置。
+- BF16 / INT8 根据形状选择分块。gfx938 的 MX 主核使用 `64×256` 分块，序列尾部按有效长度处理。
 
 调用示例：
 
 ```python
-# BF16 时 kv_scale=None；INT8/FP8 按上表传入 scale。
-logits = deepgemm.mqa_logits(
-    Q, K, Weights, ks, ke,
-    kv_scale=kv_scale, clean_logit=True,
-)
-
-# 复用调用方分配的完整输出缓冲区。
-logits = deepgemm.mqa_logits(
-    Q, K, Weights, ks, ke,
-    kv_scale=kv_scale, clean_logit=True, D_out=out,
-)
-```
-
-压缩输出（compact）统一用 `mqa_logits` 的 `(data, scale)` tuple 参数。接口按 Q/K dtype 和 KV scale 格式分发到 BF16、INT8、FP8 或下文的 packed FP4 实现。
-
-- `max_seqlen_k=W` 指定输出宽度，接受 `[1, INT32_MAX]` 内的非 bool 整数。`schedule_meta` 传 `None`。
-- `q=(Q, None)`。普通量化 Q 的 scale 预先乘入 `weights`。`kv=(K, kv_scale)` 的 scale 格式见上表。
-- 返回 FP32 `[M, W]`，行步长为 `ceil(W/256)*256` 个元素，因此返回值可能不连续。
-- 令 `L[m]=max(e[m]-s[m], 0)`，第 `m` 行的第 `j` 列对应原始 KV 位置 `s[m]+j`；仅 `0 <= j < L[m]` 的前缀有效。
-- 调用方必须保证 `W >= L[m]` 对所有行成立。接口不会在主机端读取窗口来检查容量，Graph 回放时也须满足该约束。
-- BF16、INT8、FP8 和 packed FP4 compact 输出由算子分配，有效前缀后的区域不做填充，内容未指定。tuple 接口不接受 `clean_logits`，`D_out` 只适用于 dense。
-- 下游 `topk` 须按各行有效长度 `L[m]` 读取前缀并使用实际行步长；不能直接对包含未初始化尾部的整个 `[M,W]` 调用 `torch.topk`。若需要对全宽排序，调用方应先把无效尾部掩码为 `-inf`。
-- BF16 的完整输出及压缩输出均使用固定 32×256 tile，仅按尾块与写回模式特化。INT8 和 FP8 的完整输出及压缩输出均使用 64×256 tile，按输入和输出模式选择尾块和写回特化。
-
-```python
 # W 由调用方提供，须覆盖所有行裁剪后的窗口长度。
-logits_compact = deepgemm.mqa_logits(
-    q=(Q, None),
-    kv=(K, kv_scale),
-    weights=Weights,
+# 无 scale 的一侧（如 BF16 的 Q/K、INT8/FP8 的 Q、省略 scale 的 FP8 K）可直接传 Tensor，等价于 (tensor, None)。
+logits_bf16 = deepgemm.mqa_logits(
+    q=q_bf16,
+    kv=k_bf16,
+    weights=weights,
+    cu_seq_len_k_start=ks,
+    cu_seq_len_k_end=ke,
+    max_seqlen_k=W,
+)
+
+# 带 KV scale 的格式（如 INT8 / FP8 / BF16×FP4）可对 Q 传裸 Tensor、对 KV 传 (kv_fp, kv_sf) 元组。
+logits = deepgemm.mqa_logits(
+    q=q_fp,
+    kv=(kv_fp, kv_sf),
+    weights=weights,
     cu_seq_len_k_start=ks,
     cu_seq_len_k_end=ke,
     max_seqlen_k=W,
@@ -861,21 +860,19 @@ logits_compact = deepgemm.mqa_logits(
 )
 ```
 
-原先以 Tensor 参数传入 `max_seqlen_k=W` 的调用需迁移到上述 tuple 写法。
-
 单测：`python3 -m pytest -q op_test/test_mqa_logits.py`。
-直接执行 `python3 op_test/test_mqa_logits.py -q` 同样运行 pytest 回归；该脚本不包含性能测试。
+直接执行 `python3 op_test/test_mqa_logits.py -q` 同样运行 pytest 回归。
 可用 `-k official` / `-k offsets` 分别筛选官方矩阵和偏移回归；设置 `MQA_TEST_REPORT` 可导出逐用例数值误差。
 
 ##### BF16 Q / packed FP4 K
 
-BF16 Q 和 packed FP4 K 使用同一组 compact 参数，KV tuple 提供 E2M1 打包数据及 UE8M0 打包 scale。
+BF16 Q 可直接传入 `q=q_fp`（或 `q=(q_fp, None)`）。packed FP4 K 传入 `kv=(kv_fp, kv_sf)`，其中 `kv_fp` 存放打包的 E2M1 数据，`kv_sf` 存放打包的 UE8M0 scale。
 
 ```python
 logits = deepgemm.mqa_logits(
-    q=(Q, None),
-    kv=(packed_K, packed_scales),
-    weights=Weights,
+    q=(q_fp, None),
+    kv=(kv_fp, kv_sf),
+    weights=weights,
     cu_seq_len_k_start=ks,
     cu_seq_len_k_end=ke,
     max_seqlen_k=W,
@@ -883,16 +880,41 @@ logits = deepgemm.mqa_logits(
 )
 ```
 
-- `Q`：连续 BF16 `[T,H,128]`；`packed_K`：连续 int8 `[L,64]`，每个字节按低、高 nibble 存储两个 E2M1 元素。Q/K 指针须 4 字节对齐。
-- `packed_scales`：连续 int32 `[L]`，每个元素包含四个 UE8M0 scale 字节，每个 scale 对应 32 个 K 元素。Weights 为连续 FP32 `[T,H]`。
-- `ks/ke`：同设备连续 int32 `[T]`。调用方保证 `0 <= ks <= ke <= L` 且 `ke-ks <= W`。第 `j` 列对应 `ks[row]+j`，仅窗口内的有效前缀有定义。
-- `W` 是第六个位置参数，支持 `[1,INT32_MAX]` 内的非 bool 整数。输出为 FP32 `[T,W]`，行步长为 `align(W,256)`；也支持奇数 W。tuple 接口不提供 `clean_logits` 或 `D_out`；`schedule_meta` 仅支持 None。
-- 支持 gfx936/gfx938、当前 stream 与 Graph capture/replay。Q 须为 BF16。
+- `q_fp` 为连续 BF16 `[M,H,D]`，`D` 取 64 或 128。`kv_fp` 为连续 int8 `[N,D/2]`，每个字节的低、高 4 位依次存放两个 E2M1 元素。Q、K 地址均须 4 字节对齐。
+- `H` 为正整数。缓冲区字节偏移须满足 `max(M, 1) * H * D * 2 <= INT32_MAX` 和 `N * (D/2) <= INT32_MAX`。
+- `kv_sf` 为连续 int32 `[N]`。低 `D/32` 个字节依次存储每 32 个 K 元素的 UE8M0 指数。有效字节 `0xff` 表示整组为 NaN，包含 E2M1 编码为零的元素。`D=64` 时忽略高两个字节。
+- 两种架构都在 ReLU 处将该 head 的 NaN 点积转为 0。例如 K 的有效组尺度为 `0xff` 时，该 key 的所有 head 在加权前均为 0。
+- `weights` 为连续 FP32 `[M,H]`。`ks` 和 `ke` 均为同设备的连续 int32 `[M]`。输出为 FP32 `[M,W]`，行步长为 `align(W,256)`。
 
-FP4 编译单元沿用公共的 `-mllvm -support-768-vgprs=true` 编译参数。构建入口优先选择 AICC，可显式指定：
+##### SM100 双侧 MXFP8 / MXFP4
+
+双侧 MX 格式通过 `q=(q_fp, q_sf)`、`kv=(kv_fp, kv_sf)` 传入打包 UE8M0 指数，匹配官方 SM100 语义并支持 BF16 或 FP32 权重/输出。
+
+```python
+logits = deepgemm.mqa_logits(
+    q=(q_fp, q_sf),
+    kv=(kv_fp, kv_sf),
+    weights=weights,
+    cu_seq_len_k_start=ks,
+    cu_seq_len_k_end=ke,
+    max_seqlen_k=W,
+    schedule_meta=None,
+)
+```
+
+- **MXFP8**：`q_fp` 为连续 `float8_e4m3fn [M,H,D]`，`kv_fp` 为连续 `float8_e4m3fn [N,D]`，`D ∈ {32, 64, 128}`。
+- **MXFP4**：`q_fp` 为连续 `int8 [M,H,D/2]`，`kv_fp` 为连续 `int8 [N,D/2]`，`D ∈ {64, 128}`，每字节低/高 nibble 存放两个 E2M1 元素。
+- MXFP8 数据中的 `0x7F` 和 `0xFF` 均为 NaN。MXFP4 的 E2M1 数据没有 NaN 编码。两种格式都保留由有效组尺度产生的 NaN，即使对应的权重为 0。
+- **双侧 scale** 为连续 `int32`，其中 `q_sf` 形状为 `[M,H]`，`kv_sf` 为 `[N]`。低 `D/32` 个字节各表示 32 个元素的 UE8M0 指数。有效字节 `e=0..254` 对应 `2^(e-127)`，`e=255` 表示整组为 NaN。`D=32/64` 时忽略未使用的高位字节。
+- **权重与输出**：`weights` 为 `[M,H]` 列连续 `bfloat16` 或 `float32`（支持行间 padding）；输出与 `weights` 同 dtype，逻辑形状 `[M,W]`，物理步长为 `align(W,512)`（BF16）或 `align(W,256)`（FP32），均为 1024 字节对齐。
+- gfx938 在网格规模和指数范围允许时使用 FP8 MMAC。对于 D=64 或 128 的 MXFP8，统一指数会损失精度的 Q 行按原 head 顺序重算，随后从原始数据重算受影响的 K 列。任一列表超过 1024 项或指数超出范围时，设备端切换到回退路径。
+- gfx936 对满足条件的 MXFP4 使用 INT8 MMAC。两种架构共用 BF16 MMAC。统一指数时，只有确认低指数组的 32 个元素全为正零或负零，才允许调高该组的指数。NaN 指数仍触发回退。
+- 极端指数可能使点积在乘权重之前就超出 FP32 范围。回退路径用 FP32 计算未缩放的组内点积，用 FP64 恢复尺度并按 head 顺序加权累加，最后转为输出类型。不同计算路径的末位舍入可能不同。
+
+在仓库根目录构建本地扩展后可直接运行测试。
 
 ```bash
-AICC=/opt/dtk/bin/aicc PYTORCH_ROCM_ARCH=gfx938 python3 setup.py bdist_wheel
+AICC=/opt/dtk/bin/aicc PYTORCH_ROCM_ARCH=gfx938 python3 setup.py build_ext --inplace
 python3 -m pytest -q op_test/test_mqa_logits.py
 ```
 

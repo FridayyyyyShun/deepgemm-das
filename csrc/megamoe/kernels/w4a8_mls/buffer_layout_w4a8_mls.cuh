@@ -148,15 +148,17 @@ struct alignas(256) LocalWorkHeader {
     alignas(64) int32_t  exp_row128[kMaxEPR];
     alignas(64) int32_t  exp_blk_pref[kMaxEPR + 1];
     alignas(64) uint64_t phase_args[24];
-    alignas(64) uint32_t hf_words[16];
-    uint32_t ticket_l1;
-    uint32_t ticket_l2;
-    uint32_t req_head;
-    uint32_t q_all_done;
+    alignas(128) uint32_t hf_words[16];
+    alignas(128) uint32_t ticket_l1;
+    alignas(128) uint32_t ticket_l2;
+    alignas(128) uint32_t req_head;
+    alignas(128) uint32_t q_all_done;
+    alignas(128) uint32_t l2_ready_tail;
     // Dynamic pool pointers (populated once at init from local_base)
     uint32_t* blk_arrived;    // [max_blks]
     uint32_t* l1_done;        // [max_blks]
     uint32_t* q_done;         // [max_blks]
+    uint32_t* l2_ready_ring;  // [max_blks] out-of-order ready queue for L2 consumers
     uint32_t* l1_meta;        // [max_pool]
     uint64_t* l1_a_sfrsum;    // [max_pool]
     int8_t*   l1_a_i8;        // [max_pool * H]
@@ -180,6 +182,7 @@ struct LocalWorkOffsets {
     uint64_t off_blk_arrived;
     uint64_t off_l1_done;
     uint64_t off_q_done;
+    uint64_t off_l2_ready_ring;
     uint64_t off_l1_meta;
     uint64_t off_l1_a_sfrsum;
     uint64_t off_l1_a_i8;
@@ -205,6 +208,8 @@ struct LocalWorkOffsets {
         o.off_l1_done = cur;
         cur = align256_u64(cur + uint64_t(o.max_blks) * sizeof(uint32_t));
         o.off_q_done = cur;
+        cur = align256_u64(cur + uint64_t(o.max_blks) * sizeof(uint32_t));
+        o.off_l2_ready_ring = cur;
         cur = align256_u64(cur + uint64_t(o.max_blks) * sizeof(uint32_t));
         o.off_l1_meta = cur;
         cur = align256_u64(cur + uint64_t(o.max_pool) * sizeof(uint32_t));

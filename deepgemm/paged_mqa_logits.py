@@ -155,3 +155,53 @@ def fp8_fp4_paged_mqa_logits(
         q, kv_cache, weights, context_lens, block_table, schedule_meta, max_context_len,
         indices, is_prefill=is_prefill,
     )
+
+
+PAGED_MQA_LOGITS_FP4_ABI = int(getattr(op, "PAGED_MQA_LOGITS_FP4_ABI", 0))
+PAGED_MQA_LOGITS_FP4_PAIR_MIN_REQUESTS = int(
+    getattr(op, "PAGED_MQA_LOGITS_FP4_PAIR_MIN_REQUESTS", 8)
+)
+PAGED_MQA_LOGITS_FP4_MAX_SCHEDULE_ROWS = int(
+    getattr(op, "PAGED_MQA_LOGITS_FP4_MAX_SCHEDULE_ROWS", 16384)
+)
+
+
+def get_paged_mqa_logits_fp4_metadata(
+    context_lens: torch.Tensor,
+    block_kv: int,
+    num_sms: int,
+    rows_per_request: int = 1,
+) -> torch.Tensor:
+    """Split-KV schedule planner for Scheme 2 (4-CTA/CU row-reuse/req6, 64/72-CU gfx938)."""
+    return op.get_paged_mqa_logits_fp4_metadata(context_lens, block_kv, num_sms, rows_per_request)
+
+
+def paged_mqa_logits_fp4(
+    q: torch.Tensor,
+    q_sf: torch.Tensor,
+    kv_cache: torch.Tensor,
+    weights: torch.Tensor,
+    context_lens: torch.Tensor,
+    block_table: torch.Tensor,
+    schedule_meta: Optional[torch.Tensor],
+    max_context_len: int,
+    table_block_size: int = 64,
+    out: Optional[torch.Tensor] = None,
+    rows_per_request: int = 1,
+    out_dtype: Optional[torch.dtype] = None,
+) -> torch.Tensor:
+    """FP4 paged MQA logits combining Scheme 1 (bf8) and Scheme 2 (row_reuse/req6).
+
+    out_dtype defaults to out.dtype if provided, otherwise torch.float32.
+    Only torch.float32 and torch.bfloat16 are supported. An explicit dtype
+    must match out. BF16 rounds the final FP32 score once during writeback
+    and uses Scheme 2 in auto mode. Forcing bf8 with BF16 raises an error.
+
+    Controlled by DG_FP4_PAGED_MQA_KERNEL=auto|row_reuse|bf8.
+    - Scheme 1 (bf8): DeepGEMM native E5M2 MMAC (dense decode rpr=1, tb=64).
+    - Scheme 2 (row_reuse/req6): migrated from lightop 8e7a8eb1 (verify/draft/sparse).
+    """
+    return op.paged_mqa_logits_fp4(
+        q, q_sf, kv_cache, weights, context_lens, block_table,
+        schedule_meta, max_context_len, table_block_size, out, rows_per_request, out_dtype,
+    )

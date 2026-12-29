@@ -75,6 +75,20 @@ constexpr bool split_h_fits(int hidden, bool emit_fp8) {
   return !emit_fp8 || hidden % (kShiftedReduceSplits * 128) == 0;
 }
 
+// Normal Split-H 每 token 的 CTA 数：优先大分片以增加并行度，但每 token 的
+// 完整 collapse 会被复制，总 CTA 数不超过 num_sms 以避免吞吐回退。
+constexpr int choose_normal_split_h(int hidden, int num_tokens, int num_sms, bool emit_fp8) {
+  const int unit = emit_fp8 ? 128 : 8;
+  // H=4096 的归一化只有一轮，增加分片只摊薄尾部；4 路以上收益不足以抵消复制的 collapse。
+  const int max_splits = hidden <= kWideNormalColsPerRound ? 4 : kMaxNormalReduceSplits;
+  for (int splits = max_splits; splits >= 2; splits >>= 1) {
+    if (hidden % (splits * unit) != 0) continue;
+    if (static_cast<int64_t>(num_tokens) * splits > num_sms) continue;
+    return splits;
+  }
+  return 1;
+}
+
 // Wide Normal 提供一轮和两轮实例。
 constexpr bool wide_normal_fits(int hidden) {
   return hidden <= 2 * kWideNormalColsPerRound;
@@ -97,14 +111,56 @@ constexpr int kWave4MinTokens = 8192;
 constexpr int kUnrollMinTokens = 64;
 constexpr int kResidencyLdsBytes = 8 * 1024;
 constexpr int kResidencyMaxTokens = 8192;
-constexpr int kMultiFrameSlots = 4;
-constexpr int kMultiFrameMinTokens = 1025;
+// M16 的 split 数（= 每 token 的 partial 槽数）：下限 kMinM16Slots；上限由
+// m_blocks * slots 覆盖 kM16CtasPerCu * num_sms 个 CTA 决定；每 CTA 至少
+// kMinFramesPerCta 帧，否则保持满拆（每 CTA 一帧）。
+constexpr int kMinM16Slots = 4;
+constexpr int kM16CtasPerCu = 2;
+constexpr int kMinFramesPerCta = 4;
 
-// 每个槽位包含至少两帧，且各槽位帧数相同。
-int multi_frame_slots(int frames) {
-  for (int slots = std::min(kMultiFrameSlots, frames / 2); slots >= 2; --slots)
-    if (frames % slots == 0) return slots;
-  return 0;
+int choose_m16_slots(int m_blocks, int total_frames, int num_sms, bool full_tokens) {
+  const int64_t target = static_cast<int64_t>(kM16CtasPerCu) * num_sms;
+  // 原规则先取“刚好填满 2 CTA/CU 目标”的槽数；保留它用于 grouped full-block
+  // 路径（full_tokens + 整块分片，grid 会排成 8-CTA 组），该路径的 shared-entry
+  // 调度与 grouped 发射在 sweep 中仍是最快的，不切换到线性 grid。
+  int current = total_frames;
+  for (int slots = std::min(kMinM16Slots, total_frames); slots <= total_frames; ++slots) {
+    if (total_frames % slots != 0) continue;
+    if (total_frames / slots < kMinFramesPerCta) break;
+    if (static_cast<int64_t>(m_blocks) * slots >= target) {
+      current = slots;
+      break;
+    }
+  }
+  if (full_tokens && current == total_frames && total_frames >= 8 &&
+      total_frames % 8 == 0)
+    return current;
+
+  // 波填充成本：一个 CTA 处理 frames 帧，wave 数为 ceil(CTAs / (2*SM))。
+  // 用整数运算表示 waves * (frames + 0.5)（0.5 是每波固定的 CTA 调度开销），
+  // 避免低填充末波；不使用针对某个 T/H 的白名单。
+  int best_cost = 1 << 30;
+  for (int slots = std::min(kMinM16Slots, total_frames); slots <= total_frames; ++slots) {
+    if (total_frames % slots != 0) continue;
+    const int frames = total_frames / slots;
+    const int64_t ctas = static_cast<int64_t>(m_blocks) * slots;
+    const int waves = static_cast<int>((ctas + target - 1) / target);
+    const int cost = waves * (2 * frames + 1);
+    if (cost < best_cost) best_cost = cost;
+  }
+  int best_full = 0;
+  int best_any = 0;
+  for (int slots = std::min(kMinM16Slots, total_frames); slots <= total_frames; ++slots) {
+    if (total_frames % slots != 0) continue;
+    const int frames = total_frames / slots;
+    const int64_t ctas = static_cast<int64_t>(m_blocks) * slots;
+    const int waves = static_cast<int>((ctas + target - 1) / target);
+    if (waves * (2 * frames + 1) != best_cost) continue;
+    if (best_any == 0 || slots < best_any) best_any = slots;
+    if (ctas >= target && (best_full == 0 || slots < best_full)) best_full = slots;
+  }
+  // 成本并列时优先满足目标驻留 CTA 数的更小槽位。
+  return best_full != 0 ? best_full : best_any;
 }
 
 // 按 H32 块等分，使 CTA 数接近目标值。
@@ -112,7 +168,7 @@ int choose_splits(int hidden, int num_m_blocks, int num_sms) {
   const int total = hidden / kChunkH;
   const int target = std::max(1, (8 * num_sms + num_m_blocks - 1) / num_m_blocks);
   // token 网格较小时，提高目标 CTA 数以增加并行度。
-  const int floor_splits = num_m_blocks <= 2 ? 80 : (num_m_blocks <= 64 ? 40 : 1);
+  const int floor_splits = num_m_blocks <= 2 ? num_sms : (num_m_blocks <= 64 ? num_sms / 2 : 1);
   const int want = std::max(target, floor_splits);
   // 输入至少有两块时，每个 CTA 至少处理两块。
   const int cap = std::min(kMaxSlotsHost, std::max(1, total / 2));
@@ -126,75 +182,42 @@ int choose_splits(int hidden, int num_m_blocks, int num_sms) {
 }
 
 template <typename GridSize>
-MainPlan select_main_plan(int num_tokens, int hidden, int num_sms, bool gfx936,
-                          bool bw1101, bool bf16_only, bool m1_aligned,
+MainPlan select_main_plan(int num_tokens, int hidden, int num_sms, bool m1_aligned,
                           const GridSize (&max_grid_size)[3]) {
-  const int num_m_blocks = (num_tokens + kBlockM16 - 1) / kBlockM16;
-  // 单帧 M16 CTA 处理 128 列。
+  const int num_m_blocks = ceil_div(num_tokens, kBlockM16);
+  if (num_tokens == 1 && m1_aligned) {
+    constexpr int kFrameM1H64Host = 64;
+    const int splits = ceil_div(hidden, kFrameM1H64Host);
+    return {MainTile::M1H64, splits, 1, splits, 1, 1, false, true};
+  }
+  // M16 按 H128 帧分片，无法整分或超出槽数上限时由 M32 按 H32 分片。
   const int m16_frames = hidden % kFrameM16 == 0 ? hidden / kFrameM16 : 0;
-  const bool main_m16 = gfx936 && m16_frames >= 1 && m16_frames <= kMaxSlotsHost;
-  const int mf_slots = main_m16 ? multi_frame_slots(m16_frames) : 0;
-  const bool multi_frame = mf_slots > 0 && num_tokens >= kMultiFrameMinTokens;
-  int num_splits = multi_frame ? mf_slots
-                              : (main_m16 ? m16_frames
-                                          : choose_splits(hidden, num_m_blocks, num_sms));
-  // M1/H64 的 LDS 向量加载要求缓冲区对齐，支持 32 列尾块。
-  constexpr int kFrameM1H64Host = 64;
-  const bool main_m1h64 = gfx936 && num_tokens == 1 && m1_aligned;
-  if (main_m1h64)
-    num_splits = (hidden + kFrameM1H64Host - 1) / kFrameM1H64Host;
-  // 设备网格尺寸允许时，将 M16 CTA 按八个一组组织。
-  const bool grouped = main_m16 && !main_m1h64 && !multi_frame &&
-      num_splits >= 8 && num_splits % 8 == 0 && max_grid_size[0] >= 8 &&
-      static_cast<int64_t>(max_grid_size[1]) >= num_m_blocks &&
-      static_cast<int64_t>(max_grid_size[2]) >= num_splits / 8;
-  bool compact_split = false;
-  // BW1101 可选择分片更少的紧凑块，减少 M32 填充。
-  const int64_t m32 = (int64_t(num_tokens) + kBlockM - 1) / kBlockM;
-  const int64_t m16 = (int64_t(num_tokens) + kBlockM16 - 1) / kBlockM16;
-  const int half = num_splits / 2;
-  if (bw1101 &&
-      bf16_only &&
-      m32 < m16 && m16 < 2 * m32 && 3 * m16 <= 5 * m32 &&
-      num_splits % 2 == 0 && half > 0 && hidden % (half * kChunkH) == 0 &&
-      m32 * num_splits > 2 * num_sms && m16 * half > 2 * num_sms &&
-      m16 * half <= 4 * num_sms) {
-    compact_split = true;
-    num_splits = half;
-  }
-  // BF16 网格较稀疏时，从合法的 H32 划分中联合选择块形状和分片数。
-  if (bw1101 &&
-      bf16_only &&
-      m32 <= num_sms / 2) {
-    const int chunks = hidden / kChunkH;
-    const bool use_m16 = 3 * m16 <= 5 * m32;
-    int cap = std::min(kMaxSlotsHost, chunks / 4);
-    if (use_m16) cap = std::min<int64_t>(cap, 4 * num_sms / m16);
-    const int want = use_m16 ? cap : std::max<int64_t>(16, (num_sms + m32 - 1) / m32);
-    int selected = 0;
-    for (int d = 1; d <= cap; ++d) {
-      if (chunks % d != 0) continue;
-      selected = d;
-      if (d >= want) break;
-    }
-    if (selected > 0 && (use_m16 ? m16 : m32) * selected >= num_sms) {
-      num_splits = selected;
-      compact_split = use_m16;
-    }
-  }
-  if (main_m1h64)
-    return {MainTile::M1H64, num_splits, 1, num_splits, 1, 1, false, true};
-  if (compact_split)
-    return {MainTile::BW1101M16, num_splits, 1, num_m_blocks, num_splits, 1, false,
-            num_tokens % kBlockM16 == 0};
-  if (main_m16) {
-    const int frames = m16_frames / num_splits;
+  if (m16_frames >= 1 && m16_frames <= kMaxSlotsHost) {
     const bool full_tokens = num_tokens % kBlockM16 == 0;
+    int m16_splits = choose_m16_slots(num_m_blocks, m16_frames, num_sms, full_tokens);
+    // For a non-full M16 tile whose tail occupies at least half a block, the
+    // overlap-tail kernel is compiled from the single full-block body. Prefer
+    // the full-frame grouped layout (when 8-CTA grouping is legal) so that
+    // instance keeps its 2 CTA/CU occupancy instead of a linear 1 CTA/CU layout.
+    const int tail_rows_for_slots = num_tokens % kBlockM16;
+    if (tail_rows_for_slots >= kBlockM16 / 2 &&
+        m16_frames >= 8 && m16_frames % 8 == 0 && max_grid_size[0] >= 8 &&
+        static_cast<int64_t>(max_grid_size[1]) >= num_m_blocks &&
+        static_cast<int64_t>(max_grid_size[2]) >= m16_frames / 8)
+      m16_splits = m16_frames;
+    const int frames = m16_frames / m16_splits;
+    // 设备网格尺寸允许时，将 M16 CTA 按八个一组组织。
+    const bool grouped = m16_splits == m16_frames && m16_splits >= 8 &&
+        m16_splits % 8 == 0 && max_grid_size[0] >= 8 &&
+        static_cast<int64_t>(max_grid_size[1]) >= num_m_blocks &&
+        static_cast<int64_t>(max_grid_size[2]) >= m16_splits / 8;
     if (grouped)
-      return {MainTile::M16, num_splits, frames, 8, num_m_blocks, num_splits / 8, true, full_tokens};
-    return {MainTile::M16, num_splits, frames, num_m_blocks, num_splits, 1, false, full_tokens};
+      return {MainTile::M16, m16_splits, frames, 8, num_m_blocks, m16_splits / 8, true, full_tokens};
+    return {MainTile::M16, m16_splits, frames, num_m_blocks, m16_splits, 1, false, full_tokens};
   }
-  return {MainTile::M32, num_splits, 1, static_cast<int>(m32), num_splits, 1, false,
+  const int m32_splits = choose_splits(hidden, num_m_blocks, num_sms);
+  const int m32 = static_cast<int>((int64_t(num_tokens) + kBlockM - 1) / kBlockM);
+  return {MainTile::M32, m32_splits, 1, m32, m32_splits, 1, false,
           num_tokens % kBlockM == 0};
 }
 
@@ -203,26 +226,21 @@ constexpr int reduce_rounds(int hidden, int workers) {
   return (hidden + stride - 1) / stride;
 }
 
-int small_grid_token_limit(int num_sms, bool gfx936) {
-  return gfx936 ? num_sms : num_sms / 4;
-}
-
-// gfx936 的 Grouped 路径为部分输出模式预留 LDS，以限制驻留度。
+// Grouped 路径为部分输出模式预留 LDS，以限制驻留度。
 bool grouped_wants_lds_reserve(int hidden, bool shifted, bool emit_fp8) {
   if (!(!emit_fp8 || shifted)) return false;
   return hidden != 5120 || (shifted && emit_fp8);
 }
 
 ReducePlan select_reduce_plan(int num_tokens, int hidden, int num_sms, int num_slots,
-                              bool gfx936, bool shifted, bool emit_fp8, bool write_bf16,
+                              bool shifted, bool emit_fp8, bool write_bf16,
                               bool vector_aligned) {
   const PartialMode partial =
       num_slots <= kMaxDirectSlots ? PartialMode::Direct : PartialMode::Grouped;
-  const int small_grid = small_grid_token_limit(num_sms, gfx936);
   if (shifted && vector_aligned) {
-    if (num_tokens <= small_grid && hidden >= kSplitHMinCols && split_h_fits(hidden, emit_fp8))
+    if (num_tokens <= num_sms && hidden >= kSplitHMinCols && split_h_fits(hidden, emit_fp8))
       return {ReduceTile::SplitH, partial, 0, 0, !write_bf16};
-    if (gfx936 && num_tokens > kWideMinCtasPerCu * num_sms &&
+    if (num_tokens > kWideMinCtasPerCu * num_sms &&
         num_tokens <= kMediumBatchMaxTokens && partial == PartialMode::Grouped &&
         wide_shifted_fits(hidden))
       return {ReduceTile::Wide, partial,
@@ -231,18 +249,22 @@ ReducePlan select_reduce_plan(int num_tokens, int hidden, int num_sms, int num_s
         (emit_fp8 || partial == PartialMode::Direct))
       return {ReduceTile::Wave4, partial, 0, 0, !write_bf16};
   }
-  if (!shifted && wide_normal_fits(hidden)) {
-    const int wide_limit = gfx936 ? kMediumBatchMaxTokens : small_grid;
-    const bool bw1101_h5120_fp8 = !gfx936 && hidden == 5120 && emit_fp8;
-    if (!bw1101_h5120_fp8 && num_tokens <= wide_limit)
-      return {ReduceTile::Wide, partial, reduce_rounds(hidden, kWideReduceThreads), 0, false};
+  if (!shifted && vector_aligned && hidden >= kSplitHMinCols &&
+      hidden <= 2 * kWideNormalColsPerRound && split_h_fits(hidden, emit_fp8)) {
+    const int splits = choose_normal_split_h(hidden, num_tokens, num_sms, emit_fp8);
+    if (splits > 1) {
+      return {ReduceTile::SplitH, partial, reduce_rounds(hidden, kWideReduceThreads), 0,
+              !write_bf16, splits};
+    }
   }
+  if (!shifted && num_tokens <= kMediumBatchMaxTokens && wide_normal_fits(hidden))
+    return {ReduceTile::Wide, partial, reduce_rounds(hidden, kWideReduceThreads), 0, false};
   const int std_rounds = standard_rounds(hidden, shifted);
   const bool unroll = rounds_instance_available(std_rounds, shifted) &&
       (num_tokens >= kUnrollMinTokens || (!shifted && std_rounds == 2));
   const int rounds = unroll ? std_rounds : 0;
   int lds_bytes = 0;
-  if (gfx936 && rounds != 0) {
+  if (rounds != 0) {
     const bool reserve = partial == PartialMode::Direct
         ? num_tokens < kResidencyMaxTokens
         : grouped_wants_lds_reserve(hidden, shifted, emit_fp8);
@@ -429,45 +451,56 @@ void mega_mhc(const torch::Tensor& x,
   const auto dg_arch = ::deepgemm::arch::from_name(device_prop->gcnArchName);
   const bool gfx936 = dg_arch == ::deepgemm::arch::Arch::kGfx936;
   const bool gfx938 = dg_arch == ::deepgemm::arch::Arch::kGfx938;
-  const bool bw1101 = gfx938 && num_sms == 64;
 
-  bool m1_aligned = false;
-  if (gfx936 && num_tokens == 1) {
-    m1_aligned = aligned_16b(x.data_ptr()) && aligned_16b(residual.data_ptr()) &&
-                 aligned_16b(new_residual.data_ptr()) && aligned_16b(post_mix.data_ptr()) &&
-                 aligned_16b(comb_res_mix.data_ptr()) && aligned_16b(rmsnorm_weight.data_ptr());
-    if (m1_aligned && is_shifted) m1_aligned = aligned_16b(shifted_prev_mix->data_ptr());
-    if (m1_aligned && is_shifted && y_bf16.has_value())
-      m1_aligned = aligned_16b(y_bf16->data_ptr());
+  // 全 H 融合核借用 BF16 输出暂存 U。仅 FP8 或不满足向量对齐时走分离路径。
+  constexpr int kMinFullHTokens = 2560;
+  const bool full_h_candidate =
+      (gfx936 || gfx938) && is_shifted && y_bf16.has_value() &&
+      (!y_fp8.has_value() || (reinterpret_cast<uintptr_t>(y_fp8->data_ptr()) & 7) == 0) &&
+      (hidden == 4096 || hidden == 7168) && num_tokens >= kMinFullHTokens &&
+      num_tokens % kBlockM16 == 0 && num_tokens / kBlockM16 <= device_prop->maxGridSize[0];
+  bool aligned = false;
+  if ((gfx936 || gfx938) && (num_tokens == 1 || full_h_candidate)) {
+    aligned = aligned_16b(x.data_ptr()) && aligned_16b(residual.data_ptr()) &&
+              aligned_16b(new_residual.data_ptr()) && aligned_16b(post_mix.data_ptr()) &&
+              aligned_16b(comb_res_mix.data_ptr()) && aligned_16b(rmsnorm_weight.data_ptr());
+    if (aligned && is_shifted) aligned = aligned_16b(shifted_prev_mix->data_ptr());
+    if (aligned && is_shifted && y_bf16.has_value()) aligned = aligned_16b(y_bf16->data_ptr());
   }
-  const MainPlan main = select_main_plan(num_tokens, hidden, num_sms, gfx936, bw1101,
-                                        y_bf16.has_value() && !y_fp8.has_value(), m1_aligned,
-                                        device_prop->maxGridSize);
+  const bool fused = full_h_candidate && aligned;
+  const MainPlan main = fused
+      ? MainPlan{MainTile::M16, 1, hidden / kFrameM16, num_tokens / kBlockM16, 1, 1, false, true}
+      : select_main_plan(num_tokens, hidden, num_sms, aligned,
+                         device_prop->maxGridSize);
   // M1/H64 可在末尾使用 32 列分片。
   TORCH_CHECK(main.tile == MainTile::M1H64 || hidden % (main.num_splits * kChunkH) == 0,
               "mega_mhc: internal split selection produced an illegal split count");
 
   // ---- 临时工作区 ----
-  const int num_slots = main.num_splits;
+  const int num_slots = fused ? 0 : main.num_splits;
   const int64_t partial_bytes =
       static_cast<int64_t>(num_tokens) * num_slots * kSlotsPerToken * sizeof(float);
   // 临时工作区满足向量对齐。单独检查调用方提供的输出视图。
   const bool vector_aligned = aligned_16b(rmsnorm_weight.data_ptr()) &&
       (!y_bf16.has_value() || aligned_16b(y_bf16->data_ptr())) &&
       (!y_fp8.has_value() || (reinterpret_cast<uintptr_t>(y_fp8->data_ptr()) & 7) == 0);
-  const ReducePlan reduce = select_reduce_plan(num_tokens, hidden, num_sms, num_slots, gfx936,
-                                                is_shifted, y_fp8.has_value(), y_bf16.has_value(),
-                                                vector_aligned);
+  const ReducePlan reduce = fused
+      ? ReducePlan{}
+      : select_reduce_plan(num_tokens, hidden, num_sms, num_slots, is_shifted,
+                           y_fp8.has_value(), y_bf16.has_value(), vector_aligned);
   const int64_t bf16_scratch_bytes =
       reduce.needs_bf16_scratch ? static_cast<int64_t>(num_tokens) * hidden * kBf16Bytes : 0;
   // 只为逐次打包路径预留打包缓冲。
   const int64_t fn_packed_bytes = fn_packed.has_value()
       ? 0
       : (static_cast<int64_t>(hidden) / kChunkH) * kPackedFnChunkBytes;
-  auto scratch = torch::empty({partial_bytes + bf16_scratch_bytes +
-                              kPackedFnAlignment + fn_packed_bytes},
-                             x.options().dtype(torch::kByte));
-  void* partial_ptr = scratch.data_ptr();
+  // 融合路径无需 partial，调用方已打包 Fn 时也无需申请工作区。
+  torch::Tensor scratch;
+  if (!fused || !fn_packed.has_value()) {
+    scratch = torch::empty({partial_bytes + bf16_scratch_bytes + kPackedFnAlignment +
+                            fn_packed_bytes}, x.options().dtype(torch::kByte));
+  }
+  void* partial_ptr = fused ? nullptr : scratch.data_ptr();
   void* u_io_ptr = nullptr;
   if (y_bf16.has_value())
     u_io_ptr = y_bf16->data_ptr();
@@ -522,13 +555,19 @@ void mega_mhc(const torch::Tensor& x,
 
 #if defined(DEEPGEMM_ENABLE_GFX936)
   if (gfx936) {
-    mega_mhc_launch_gfx936(args);
+    if (fused)
+      mega_mhc_launch_full_h(args);
+    else
+      mega_mhc_launch_gfx936(args);
     return;
   }
 #endif
 #if defined(DEEPGEMM_ENABLE_GFX938)
   if (gfx938) {
-    mega_mhc_launch_gfx938(args);
+    if (fused)
+      mega_mhc_launch_full_h(args);
+    else
+      mega_mhc_launch_gfx938(args);
     return;
   }
 #endif

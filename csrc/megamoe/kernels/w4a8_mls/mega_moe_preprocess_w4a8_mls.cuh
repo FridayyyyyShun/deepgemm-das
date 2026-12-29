@@ -275,21 +275,24 @@ void w4a8_mls_prepare_and_preprocess_small_kernel(
     uint32_t* blk_arr = loc->blk_arrived;
     uint32_t* l1_dn   = loc->l1_done;
     uint32_t* q_dn    = loc->q_done;
+    uint32_t* l2_ring = loc->l2_ready_ring;
     for (uint32_t i = uint32_t(tid); i < max_blks; i += uint32_t(Threads)) {
         blk_arr[i] = 0u;
         l1_dn[i]   = 0u;
         q_dn[i]    = 0u;
+        l2_ring[i] = 0xffffffffu;
     }
     for (int i = tid; i < num_experts; i += Threads) {
         loc->send_cnt[i] = 0u;
     }
     if (tid < 16) loc->hf_words[tid] = 0u;
     if (tid == 0) {
-        loc->device_epoch = ep;
-        loc->ticket_l1    = 0u;
-        loc->ticket_l2    = 0u;
-        loc->req_head     = 0u;
-        loc->q_all_done   = 0u;
+        loc->device_epoch  = ep;
+        loc->ticket_l1     = 0u;
+        loc->ticket_l2     = 0u;
+        loc->req_head      = 0u;
+        loc->q_all_done    = 0u;
+        loc->l2_ready_tail = 0u;
     }
     __syncthreads();
 

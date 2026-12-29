@@ -253,6 +253,16 @@ __device__ __forceinline__ void mls_64x32_b8_t(const rsrc_t& sr, uint32_t lds_ad
 #endif
 }
 
+__device__ __forceinline__ void mls_128x16_b8_t(const rsrc_t& sr, uint32_t lds_addr) {
+#if defined(__gfx938__)
+    const uint32_t dst = lds_addr | 0x80000000u;
+    asm volatile(
+        "s_nop 4\n\t"
+        "matrix_load_128x16_b8 %0, %1, moffset:0 t lds\n"
+        :: "s"(sr), "s"(dst) : "memory");
+#endif
+}
+
 __device__ __forceinline__ void set_m0_lds(uint32_t lds_addr) {
 #if defined(__gfx938__)
     const uint32_t m0v = lds_addr | 0x80000000u;

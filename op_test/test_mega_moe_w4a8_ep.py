@@ -39,6 +39,8 @@ Env:
     W4A8_TOKEN_MODE             full | decode | prefill | default | specific
     W4A8_LOCAL_TOKENS           specific 模式的 per-rank token，逗号分隔
     W4A8_NUM_RANKS              CLI 未传 ranks 时的默认值 (4)
+    W4A8_ACTIVE_RANKS           First N ranks supply inputs (LL only). All ranks serve experts.
+    W4A8_SYMM_CAPACITY          Shared MegaMoE buffer capacity, independent of actual T
     DG_MEGA_NNODES              节点数 (1；双机 2×16 设 2)
     DG_MEGA_NODE_RANK           本机节点编号 (0..DG_MEGA_NNODES-1)
     DG_MEGA_PEER_MEMORY         ipc (默认) | rpc (跨机超节点必需)
@@ -834,6 +836,10 @@ def bench_kineto(fn, kernel_names, num_tests=None, barrier=None, flush_l2=True):
 
 def _dump_compare(rank, combine_ref, combined_x):
     """Aligned with the mega-moe test's _dump_compare: stats + allclose."""
+    if combined_x.numel() == 0:
+        assert combine_ref.shape == combined_x.shape
+        print(f"[rank {rank}] no local output rows, participated in EP", flush=True)
+        return True, 0.0
     ref_f, fus_f = combine_ref.float(), combined_x.float()
     abs_diff = (ref_f - fus_f).abs()
     rel_diff = abs_diff / (ref_f.abs() + 1e-6)
@@ -885,7 +891,14 @@ def ep_per_rank(local_rank, num_ranks, num_experts, top_k, tokens, hidden_size,
     dist.init_process_group("nccl", rank=rank, world_size=num_ranks)
     group = dist.group.WORLD
 
-    tokens_local = tokens // num_ranks
+    tokens_active = tokens // num_ranks
+    active_ranks = int(os.environ.get("W4A8_ACTIVE_RANKS", num_ranks))
+    capacity = int(os.environ.get("W4A8_SYMM_CAPACITY", tokens_active))
+    if not 1 <= active_ranks <= num_ranks or capacity < tokens_active:
+        raise ValueError("Invalid W4A8_ACTIVE_RANKS or W4A8_SYMM_CAPACITY")
+    if active_ranks < num_ranks and tokens_active >= NORMAL_MODE_TOKEN_THRESHOLD:
+        raise ValueError("Partial input ranks are supported for LL decode only")
+    tokens_local = tokens_active if rank < active_ranks else 0
     num_local_experts = num_experts // num_ranks
     device = torch.cuda.current_device()
     if STAGE_TIMING:
@@ -903,7 +916,7 @@ def ep_per_rank(local_rank, num_ranks, num_experts, top_k, tokens, hidden_size,
         or "ipc"
     )
     print(f"[rank {rank}] W4A8 EP local_dev={local_device} peer_mem={peer_mem} "
-          f"tokens_local={tokens_local} experts={num_experts} "
+          f"tokens_local={tokens_local} experts={num_experts} capacity={capacity} "
           f"local_e={num_local_experts} H={hidden_size} IH={intermediate_size} "
           f"topk={top_k} check={int(CHECK_RST)} clamp={ACTIVATION_CLAMP} "
           f"fast_math={FAST_MATH} golden_act="
@@ -960,7 +973,7 @@ def ep_per_rank(local_rank, num_ranks, num_experts, top_k, tokens, hidden_size,
             (tokens_local, top_k), 1.0 / top_k, device=device,
             dtype=torch.float32,
         )
-        expected_per_expert = num_ranks * tokens_local * top_k // num_experts
+        expected_per_expert = active_ranks * tokens_active * top_k // num_experts
         print(f"[rank {rank}] balanced topk: {expected_per_expert} items/expert, "
               f"{expected_per_expert * num_local_experts} rows/rank", flush=True)
     topk_ids = topk_ids.to(torch.int64).contiguous()
@@ -971,6 +984,7 @@ def ep_per_rank(local_rank, num_ranks, num_experts, top_k, tokens, hidden_size,
             topk_ids.reshape(-1), minlength=num_experts,
         ).to(torch.int64)
         dist.all_reduce(expert_tokens, op=dist.ReduceOp.SUM)
+        assert expert_tokens.sum().item() == active_ranks * tokens_active * top_k
         per_rank_expert = expert_tokens.view(num_ranks, num_local_experts)
         if HOT_RANKS:
             loads = per_rank_expert.sum(dim=1).cpu().tolist()
@@ -1052,7 +1066,7 @@ def ep_per_rank(local_rank, num_ranks, num_experts, top_k, tokens, hidden_size,
     sym_buf_pre = None
     if os.environ.get("DG_PREALLOC_SYMM", "0") == "1":
         sym_buf_pre = megamoe.get_symm_buffer_for_mega_moe(
-            group, num_experts, tokens_local, top_k, hidden_size,
+            group, num_experts, capacity, top_k, hidden_size,
             intermediate_size, mode="w4a8",
         )
         print(f"[rank {rank}] preallocated SymmBuffer before golden", flush=True)
@@ -1098,9 +1112,16 @@ def ep_per_rank(local_rank, num_ranks, num_experts, top_k, tokens, hidden_size,
                 group, num_rdma_bytes=num_rdma_bytes, low_latency_mode=True,
                 num_qps_per_rank=num_local_experts, explicitly_destroy=True,
             )
+            # DeepEP LL requires positive T. A masked row sends no routes and
+            # lets empty sources compute remote experts in the reference only.
+            ref_x, ref_ids, ref_w = x_bf16, topk_ids, topk_weights
+            if tokens_local == 0:
+                ref_x = x_bf16.new_zeros((1, hidden_size))
+                ref_ids = topk_ids.new_full((1, top_k), -1)
+                ref_w = topk_weights.new_zeros((1, top_k))
             golden_args = (
-                num_ranks, num_experts, tokens_local, x_bf16,
-                topk_ids, topk_weights, w13_packed,
+                num_ranks, num_experts, ref_x.size(0), ref_x,
+                ref_ids, ref_w, w13_packed,
                 _as_hipc_w_scale_div16(w13_scale), w2_packed,
                 _as_hipc_w_scale_div16(w2_scale), async_mode, buffer, rank,
             )
@@ -1112,6 +1133,7 @@ def ep_per_rank(local_rank, num_ranks, num_experts, top_k, tokens, hidden_size,
                 warmup=golden_warmup, iters=golden_iters, barrier_fn=barrier_fn,
                 use_graph=BENCH_REF_CUDAGRAPH_LL, profile_tag="GOLDEN",
             )
+            combine_ref = combine_ref[:tokens_local]
         buffer.destroy()
         torch.cuda.empty_cache()
         dist.barrier()
@@ -1129,7 +1151,7 @@ def ep_per_rank(local_rank, num_ranks, num_experts, top_k, tokens, hidden_size,
     sym_buf = sym_buf_pre
     if sym_buf is None:
         sym_buf = megamoe.get_symm_buffer_for_mega_moe(
-            group, num_experts, tokens_local, top_k, hidden_size,
+            group, num_experts, capacity, top_k, hidden_size,
             intermediate_size, mode="w4a8",
         )
     with hang_watchdog(sym_buf, rank, num_ranks, num_experts,
@@ -1189,8 +1211,9 @@ def ep_per_rank(local_rank, num_ranks, num_experts, top_k, tokens, hidden_size,
         else:
             passed, max_abs = True, 0.0
             golden_ms, speedup = None, None
-            print(f"[rank {rank}] y min={y.min().item():.6f} max={y.max().item():.6f} "
-                  f"finite={finite}", flush=True)
+            bounds = (f"min={y.min().item():.6f} max={y.max().item():.6f}"
+                      if y.numel() else "empty")
+            print(f"[rank {rank}] y {bounds} finite={finite}", flush=True)
             flag = torch.tensor([1 if finite else 0], device=device, dtype=torch.int32)
             dist.all_reduce(flag, op=dist.ReduceOp.MIN)
             all_pass = int(flag.item()) == 1

@@ -27,6 +27,17 @@ namespace deepgemm::mega_mhc
   constexpr int kM16MixWaveBytes = 1024;
   constexpr int kM16AccOffset = 4096; // x 平面在 wave 块内的偏移 = 4 × 1024
 
+  // Shifted 满块 grouped 的紧凑布局：X 不再落 LDS（直接进寄存器 rX）；
+  // wave 只需 4 个 1024 B 的 R/Z 平面，收尾 ACC 复用这 16 KiB：
+  //   [0, 4096)     acc tile0（4 wave × 1024 B）
+  //   [4096, 8192)  acc tile1（4 wave × 1024 B）
+  //   [16384, 17920) 共享 comb(1024) + post(256) + pre(256)
+  constexpr int kM16CompactWaveBytes = 4096;
+  constexpr int kM16CompactMixBase = 16384;
+  constexpr int kM16CompactArenaBytes = 17920;
+  constexpr int kM16CompactAccStride = 1024;
+  constexpr int kM16CompactAcc1Base = 4096;
+
   // 一条 16 B 的 global→LDS 直写：m0 = 目的切片基址（wave 均匀），落点 = m0 + lane*16 B。
   // 64 lane × 16 B = 1024 B，恰好一个平面；直写数据的可读性由 VM 计数器门控。
   __device__ __forceinline__ void buf_load_lds_x4(const BufRsrc &rsrc, unsigned soff, int voff,
@@ -95,6 +106,29 @@ namespace deepgemm::mega_mhc
                  "ds_read_b128 %4, %9\n"
                  : "=&v"(o0), "=&v"(o1), "=&v"(o2), "=&v"(o3), "=&v"(o4)
                  : "v"(a_x), "v"(a_r0), "v"(a1), "v"(a2), "v"(a3)
+                 : "memory");
+    asm_pin();
+  }
+
+  // 紧凑布局入口：X 已经通过 buffer_load_dwordx4 直接落在寄存器 xraw，
+  // 这里用同一个 vmcnt(1) 门把 X 物化并发出余下四条 b128 读（R0、C1..C3）。
+  // 相比 wait_vm1_five_b128 少一条 X 的 ds_read_b128，并释放 X 的 1024 B LDS。
+  __device__ __forceinline__ void wait_vm1_four_b128_x(
+      u32x4 xraw, unsigned a_r0, unsigned a1, unsigned a2, unsigned a3,
+      u32x2 &xlo, u32x2 &xhi, u32x4 &o0, u32x4 &o1, u32x4 &o2, u32x4 &o3)
+  {
+    const u32x2 xraw_lo = __builtin_shufflevector(xraw, xraw, 0, 1);
+    const u32x2 xraw_hi = __builtin_shufflevector(xraw, xraw, 2, 3);
+    asm_pin();
+    asm volatile("s_waitcnt vmcnt(1)\n\t"
+                 "v_mov_b64 %0, %6\n\t"
+                 "v_mov_b64 %1, %7\n\t"
+                 "ds_read_b128 %2, %8\n\t"
+                 "ds_read_b128 %3, %9\n\t"
+                 "ds_read_b128 %4, %10\n\t"
+                 "ds_read_b128 %5, %11\n"
+                 : "=&v"(xlo), "=&v"(xhi), "=&v"(o0), "=&v"(o1), "=&v"(o2), "=&v"(o3)
+                 : "v"(xraw_lo), "v"(xraw_hi), "v"(a_r0), "v"(a1), "v"(a2), "v"(a3)
                  : "memory");
     asm_pin();
   }
@@ -475,6 +509,39 @@ namespace deepgemm::mega_mhc
     asm_pin();
   }
 
+  // 紧凑布局的 ACC 立即数版：tile0 在 [0, 4096)、tile1 在 [4096, 8192)，
+  // 每 wave stride 1024 B（与旧布局相同的 bank 相位）。
+  __device__ __forceinline__ void issue_acc8_reduce_compact_imm(unsigned base,
+                                                                uint32_t (&r)[8])
+  {
+    static_assert(0 * kM16CompactAccStride == 0x0000, "compact acc offset 0 drifted");
+    static_assert(1 * kM16CompactAccStride == 0x0400, "compact acc offset 1 drifted");
+    static_assert(2 * kM16CompactAccStride == 0x0800, "compact acc offset 2 drifted");
+    static_assert(3 * kM16CompactAccStride == 0x0c00, "compact acc offset 3 drifted");
+    static_assert(kM16CompactAcc1Base + 0 * kM16CompactAccStride == 0x1000,
+                  "compact acc offset 4 drifted");
+    static_assert(kM16CompactAcc1Base + 1 * kM16CompactAccStride == 0x1400,
+                  "compact acc offset 5 drifted");
+    static_assert(kM16CompactAcc1Base + 2 * kM16CompactAccStride == 0x1800,
+                  "compact acc offset 6 drifted");
+    static_assert(kM16CompactAcc1Base + 3 * kM16CompactAccStride == 0x1c00,
+                  "compact acc offset 7 drifted");
+    asm_pin();
+    asm volatile("ds_read_b32 %0, %8 offset:0x0000\n\t"
+                 "ds_read_b32 %1, %8 offset:0x0400\n\t"
+                 "ds_read_b32 %2, %8 offset:0x0800\n\t"
+                 "ds_read_b32 %3, %8 offset:0x0c00\n\t"
+                 "ds_read_b32 %4, %8 offset:0x1000\n\t"
+                 "ds_read_b32 %5, %8 offset:0x1400\n\t"
+                 "ds_read_b32 %6, %8 offset:0x1800\n\t"
+                 "ds_read_b32 %7, %8 offset:0x1c00\n"
+                 : "=&v"(r[0]), "=&v"(r[1]), "=&v"(r[2]), "=&v"(r[3]), "=&v"(r[4]),
+                   "=&v"(r[5]), "=&v"(r[6]), "=&v"(r[7])
+                 : "v"(base)
+                 : "memory");
+    asm_pin();
+  }
+
   template <int kN>
   __device__ __forceinline__ void finish_acc8_reduce_imm(uint32_t (&r)[8], float &proj0,
                                                          float &proj1)
@@ -517,7 +584,7 @@ namespace deepgemm::mega_mhc
   }
 
   // 单帧和多帧调度按同一布局发布投影。
-  template <bool kFullBlock, bool kGrouped>
+  template <bool kFullBlock, bool kGrouped, bool kCompact = false>
   __device__ __forceinline__ void publish_m16_partial(
       const MainParams &p, unsigned arena_lds, unsigned acc_wr0, unsigned acc_wr1,
       unsigned acc_rd_off, fp32x4 acc0, fp32x4 acc1, int m_base, int row_mma,
@@ -549,21 +616,40 @@ namespace deepgemm::mega_mhc
     {
       // 常量偏移折进立即数：基址已在 barrier 之前备好，放行后第一条指令就是 DS 读。
       uint32_t acc_r[8];
-      issue_acc8_reduce_imm(acc_rd_base, acc_r);
+      if constexpr (kCompact)
+        issue_acc8_reduce_compact_imm(acc_rd_base, acc_r);
+      else
+        issue_acc8_reduce_imm(acc_rd_base, acc_r);
       finish_acc8_reduce_imm<kGateAcc>(acc_r, proj0, proj1);
     }
     else
     {
-      // 线性 grid：八条读按 wave/tile 现算地址。
-      read_acc8_reduce<kGateAcc>(arena_lds + 0u * kM16WaveBytes + kM16AccOffset + acc_rd_off,
-                                 arena_lds + 1u * kM16WaveBytes + kM16AccOffset + acc_rd_off,
-                                 arena_lds + 2u * kM16WaveBytes + kM16AccOffset + acc_rd_off,
-                                 arena_lds + 3u * kM16WaveBytes + kM16AccOffset + acc_rd_off,
-                                 arena_lds + kM16MixBase + 0u * kM16MixWaveBytes + acc_rd_off,
-                                 arena_lds + kM16MixBase + 1u * kM16MixWaveBytes + acc_rd_off,
-                                 arena_lds + kM16MixBase + 2u * kM16MixWaveBytes + acc_rd_off,
-                                 arena_lds + kM16MixBase + 3u * kM16MixWaveBytes + acc_rd_off,
-                                 proj0, proj1);
+      if constexpr (kCompact)
+      {
+        read_acc8_reduce<kGateAcc>(
+            arena_lds + 0u * kM16CompactAccStride + acc_rd_off,
+            arena_lds + 1u * kM16CompactAccStride + acc_rd_off,
+            arena_lds + 2u * kM16CompactAccStride + acc_rd_off,
+            arena_lds + 3u * kM16CompactAccStride + acc_rd_off,
+            arena_lds + kM16CompactAcc1Base + 0u * kM16CompactAccStride + acc_rd_off,
+            arena_lds + kM16CompactAcc1Base + 1u * kM16CompactAccStride + acc_rd_off,
+            arena_lds + kM16CompactAcc1Base + 2u * kM16CompactAccStride + acc_rd_off,
+            arena_lds + kM16CompactAcc1Base + 3u * kM16CompactAccStride + acc_rd_off,
+            proj0, proj1);
+      }
+      else
+      {
+        // 线性 grid：八条读按 wave/tile 现算地址。
+        read_acc8_reduce<kGateAcc>(arena_lds + 0u * kM16WaveBytes + kM16AccOffset + acc_rd_off,
+                                   arena_lds + 1u * kM16WaveBytes + kM16AccOffset + acc_rd_off,
+                                   arena_lds + 2u * kM16WaveBytes + kM16AccOffset + acc_rd_off,
+                                   arena_lds + 3u * kM16WaveBytes + kM16AccOffset + acc_rd_off,
+                                   arena_lds + kM16MixBase + 0u * kM16MixWaveBytes + acc_rd_off,
+                                   arena_lds + kM16MixBase + 1u * kM16MixWaveBytes + acc_rd_off,
+                                   arena_lds + kM16MixBase + 2u * kM16MixWaveBytes + acc_rd_off,
+                                   arena_lds + kM16MixBase + 3u * kM16MixWaveBytes + acc_rd_off,
+                                   proj0, proj1);
+      }
     }
 
     // ---- 投影部分和 ----

@@ -113,6 +113,29 @@ namespace deepgemm::mega_mhc
     return static_cast<uint16_t>((bits + 0x7fffu + lsb) >> 16);
   }
 
+  // gfx938 每次转换两个相邻元素。软件路径按原顺序逐元素转换并消费。
+  template <int Count, auto SoftwareRne, class Producer, class Consumer>
+  __device__ __forceinline__ void convert_bf16_rne(Producer value, Consumer consume)
+  {
+#if defined(__gfx938__)
+    static_assert(Count % 2 == 0);
+#pragma unroll
+    for (int i = 0; i < Count; i += 2)
+    {
+      const float lo = value(i);
+      const float hi = value(i + 1);
+      uint32_t packed;
+      asm("v_cvt_pk_bf16_f32 %0, %1, %2" : "=v"(packed) : "v"(lo), "v"(hi));
+      consume(i, static_cast<uint16_t>(packed));
+      consume(i + 1, static_cast<uint16_t>(packed >> 16));
+    }
+#else
+#pragma unroll
+    for (int i = 0; i < Count; ++i)
+      consume(i, SoftwareRne(value(i)));
+#endif
+  }
+
   // 软件 E4M3FN 编码：RNE 舍入、次正规数与带符号零；超出编码范围时返回 NaN。
   __device__ __forceinline__ uint8_t f32_to_e4m3fn(float x)
   {
@@ -154,6 +177,28 @@ namespace deepgemm::mega_mhc
     if (base >= 8u)
       return static_cast<uint8_t>(sign | (1u << 3));
     return static_cast<uint8_t>(sign | base);
+  }
+
+  // 有限 FP32 值按 RNE 编码 E4M3FN（无分支）。与 f32_to_e4m3fn 在所有有限输入上
+  // 逐位一致，包括次正规数、带符号零和超出编码范围的 NaN。NaN/Inf 仍走 f32_to_e4m3fn。
+  __device__ __forceinline__ uint8_t f32_to_e4m3fn_finite(float x)
+  {
+    const uint32_t b = __builtin_bit_cast(uint32_t, x);
+    const uint32_t sign = (b >> 24) & 0x80u;
+    const uint32_t ax = b & 0x7fffffffu;
+    // 正规数（|x| >= 2^-6）：E4M3 指数 E = FP32 指数 - 120。把 E 和尾数放进同一
+    // 整数，低位加 0x7ffff 与尾数最低位实现 RNE，尾数进位自然进入指数。
+    uint32_t norm_code =
+        ((ax - 0x3c000000u) + 0x7ffffu + ((ax >> 20) & 1u)) >> 20;
+    // 超出编码范围时原实现返回 NaN；钳位保持同样的 0x7f 编码。
+    norm_code = norm_code < 0x7fu ? norm_code : 0x7fu;
+    // 次正规数（|x| < 2^-6）：加 2^14 的魔数偏置，让 FP32 的 RNE 直接完成 2^-9
+    // 量子化（含半数舍入到偶数以及 7.5 * 2^-9 进位到最小正规数）。
+    const float biased = __uint_as_float(ax) + 0x1p14f;
+    const uint32_t sub_code =
+        __builtin_bit_cast(uint32_t, biased) - 0x46800000u;
+    const uint32_t code = ax < 0x3c800000u ? sub_code : norm_code;
+    return static_cast<uint8_t>(sign | code);
   }
 
   // amax 是下限为 1e-4 的 BF16 幅值。除以
@@ -224,6 +269,7 @@ namespace deepgemm::mega_mhc
     float rmsnorm_scale;
     bool is_shifted;
     int flags;  // 来自 MegaMhcLaunchArgs 的输出标志。
+    int normal_split_width;  // Normal Split-H 每 CTA 的列数。
   };
 
 }  // namespace deepgemm::mega_mhc

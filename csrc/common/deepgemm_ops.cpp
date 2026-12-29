@@ -26,6 +26,7 @@
 #include "kernel_registry_decls.h"
 #include "paged_mqa_logits/dispatch.h"
 #include "paged_mqa_logits/paged_sparse_mqa.h"
+#include "paged_mqa_logits/paged_mqa_logits_fp4_row_reuse.h"
 #include "mega_mhc.h"
 
 #include <optional>

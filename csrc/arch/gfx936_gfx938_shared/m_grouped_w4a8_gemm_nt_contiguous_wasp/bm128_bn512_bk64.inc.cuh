@@ -357,7 +357,7 @@ torch::Tensor run(
     TORCH_CHECK(packed_weight.scalar_type() == at::kChar,
                 "packed_weight must be int8");
     TORCH_CHECK(output.scalar_type() == at::kBFloat16,
-                "W4A8 WASP mode 1006 currently supports BF16 output");
+                "W4A8 WASP currently supports BF16 output");
     TORCH_CHECK(input_scale.scalar_type() == at::kFloat &&
                     weight_scale.scalar_type() == at::kFloat,
                 "scales must be float32");
@@ -390,7 +390,7 @@ torch::Tensor run(
     TORCH_CHECK(M % GemmTraitsPC::kBlockM == 0 &&
                     N % GemmTraitsPC::kBlockN == 0 &&
                     K % GemmTraitsPC::kStageK == 0,
-                "W4A8 WASP mode 1006 requires M divisible by 128, N by 512, K by 64, and experts padded to 128 rows");
+                "W4A8 WASP requires M divisible by 128, N by 512, K by 64, and experts padded to 128 rows");
 
     if (M == 0 || N == 0) return output;
     DeepGemm_params params{};

@@ -58,13 +58,12 @@ namespace deepgemm::mega_mhc
       }
       bf16x4 hi4;
       bf16x4 lo4;
-#pragma unroll
-      for (int j = 0; j < 4; ++j)
-      {
-        const uint16_t hb = f32_to_bf16_rne_bits(v[j]);
-        hi4[j] = hb;
-        lo4[j] = f32_to_bf16_rne_bits(v[j] - bf16_bits_to_f32(hb));
-      }
+      convert_bf16_rne<4, f32_to_bf16_rne_bits>(
+          [&](int j) { return v[j]; },
+          [&](int j, uint16_t bits) { hi4[j] = bits; });
+      convert_bf16_rne<4, f32_to_bf16_rne_bits>(
+          [&](int j) { return v[j] - bf16_bits_to_f32(hi4[j]); },
+          [&](int j, uint16_t bits) { lo4[j] = bits; });
       int p_hi;
       int p_lo;
       int n_hi;

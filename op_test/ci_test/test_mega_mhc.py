@@ -26,7 +26,7 @@ from mega_mhc_utils import (
 RUN_CUDA_GRAPH = False
 
 # 按前缀覆盖不同形状和架构的主核与归约核，不计入独立的 Fn 打包核。
-MHC_KERNELS = ('mega_mhc_main_', 'mega_mhc_reduce_')
+MHC_KERNELS = ('mega_mhc_main_', 'mega_mhc_reduce_', 'mega_mhc_main_m16_full_h_fused_kernel')
 
 def enumerate_cases():
     sf_layout_list = ('col', 'extra')
@@ -446,20 +446,23 @@ def test_mega_mhc_performance() -> None:
         kernel_times = bench_kineto(lambda: run_mega_mhc(inputs, outputs),
                                     perf_kernels,
                                     suppress_kineto_output=True)
-        if any(t <= 0 for t in kernel_times):
+        main_t, reduce_t, fused_t = kernel_times
+        # 融合核也匹配 main 前缀，只计时一次，且它不单独发射 reduce。
+        fused = fused_t > 0
+        if main_t <= 0 or (fused and reduce_t > 0) or (not fused and reduce_t <= 0):
             raise RuntimeError(
                 f'Kineto 未采集到完整的 Mega-MHC 耗时: {mode}, {sf_layout}, '
                 f'T={num_tokens}, H={hidden}, {dict(zip(perf_kernels, kernel_times))}')
-        kernel_t = sum(kernel_times)
+        kernel_t = main_t + reduce_t
         logical_inputs = [tensor for tensor in inputs.values() if isinstance(tensor, torch.Tensor)]
         logical_bytes = count_bytes(*logical_inputs, *actual.values())
-        intermediate_io_bytes = 2 * count_bytes(outputs['y_bf16'])
-        if not is_shifted:
-            intermediate_io_bytes += count_bytes(outputs['new_residual'])
-        if get_arch_name().startswith('gfx938'):
-            # norm_input / rms_inv scratch written by the last wide stage and read by
-            # the next one; the split-H per-slice partials are <1% and not counted
-            intermediate_io_bytes += 2 * num_tokens * (hidden * 2 + 4)
+        if fused:
+            # H7168 的融合核临时写回并回读 24 帧 U，每帧 128 列 BF16。
+            intermediate_io_bytes = 2 * num_tokens * 24 * 128 * 2 if hidden == 7168 else 0
+        else:
+            intermediate_io_bytes = 2 * count_bytes(outputs['y_bf16'])
+            if not is_shifted:
+                intermediate_io_bytes += count_bytes(outputs['new_residual'])
         bandwidth = logical_bytes / kernel_t / 1e9
         bandwidth_incl_scratch = (logical_bytes + intermediate_io_bytes) / kernel_t / 1e9
         print(f' > {sf_layout:5} T={num_tokens:5}, H={hidden:4}: {kernel_t * 1e6:6.1f} us, '

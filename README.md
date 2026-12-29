@@ -54,7 +54,7 @@ MegaMoE fabric 通信需要 DTK 26.10+；旧 DTK 下的 HIP IPC 路径和构建�
 
 ### 非分页与分页 MQA logits
 
-- `mqa_logits`：窗口内的 query-key 分数计算，包含 BF16、INT8、FP8 和 BF16/FP4 路径，支持 Tensor 完整输出与 tuple 压缩输出。
+- `mqa_logits`：窗口内的 query-key 分数计算，包含 BF16、INT8、FP8、BF16/FP4 以及双侧 MXFP8 / MXFP4 路径，统一按行输出有效窗口 `[M, W]`（无 scale 的一侧可直接传 `Tensor`）。
 - `fp8_fp4_paged_mqa_logits`：Dense 分页 logits，调度元数据由 `get_paged_mqa_logits_metadata` 生成。
 - `page_mqa_logits_sparse_mask`、`page_mqa_logits_sparse_mask_grouped`、`page_mqa_logits_sparse_mask_grouped_int8`：稀疏分页接口。
 - `fp8_fp4_paged_sparse_mqa_logits`：候选 Sparse 分页 logits，使用 `get_paged_sparse_mqa_logits_metadata` 生成的元数据。
@@ -74,6 +74,7 @@ python3 -m pytest -q op_test/test_mqa_logits.py
 
 ## 发布说明
 
+- MQA logits：新增双侧 MXFP8 / MXFP4 支持并统一为按行窗口输出 `[M, W]`，移除原 dense `[M, N]` 输出及 `kv_scale`、`clean_logit`、`D_out` 参数；无 scale 一侧可直接传 `Tensor`，调用须显式传入 `max_seqlen_k=W`。
 - Mega-MHC：`mega_mhc_prepare_fn` 改为返回形状 `(H/32, 4, 3, 64, 2, 4)` 的连续 BF16 tensor。旧版 flat buffer 会被拒绝，并提示重新 prepare。
 - Mega-MHC：`MEGA_MHC_LAUNCH` 试验模式退出。默认的 main + reduce 两段式发射是唯一路径。
 

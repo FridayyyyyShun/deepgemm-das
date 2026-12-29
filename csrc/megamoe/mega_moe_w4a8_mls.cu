@@ -148,6 +148,7 @@ static pybind11::dict w4a8_mls_init_local_work(
     hdr.blk_arrived       = reinterpret_cast<uint32_t*>(base + l_off.off_blk_arrived);
     hdr.l1_done           = reinterpret_cast<uint32_t*>(base + l_off.off_l1_done);
     hdr.q_done            = reinterpret_cast<uint32_t*>(base + l_off.off_q_done);
+    hdr.l2_ready_ring     = reinterpret_cast<uint32_t*>(base + l_off.off_l2_ready_ring);
     hdr.l1_meta           = reinterpret_cast<uint32_t*>(base + l_off.off_l1_meta);
     hdr.l1_a_sfrsum       = reinterpret_cast<uint64_t*>(base + l_off.off_l1_a_sfrsum);
     hdr.l1_a_i8           = reinterpret_cast<int8_t*>(base + l_off.off_l1_a_i8);
@@ -443,9 +444,9 @@ static void w4a8_mls_launch(
     P.clamp_val   = activation_clamp;
 
     if (use_decode) {
-        const bool want_1w = use_bf16 && (
-            (decode_mode == 1) ||
-            ((decode_mode < 0) && (T <= 128) && (int64_t(T) * num_topk <= 2ll * epr)));
+        // Optimized BK=128 Decode4W outperforms Decode1W across all shapes (including T=1, 8
+        // by ~21-60us); keep Decode1W available via explicit DG_W4A8_MLS_DECODE=1 override.
+        const bool want_1w = use_bf16 && (decode_mode == 1);
         if (want_1w) {
             auto launch_dec1w = [&](auto kernel_fn) {
                 int occ = 0;
@@ -461,23 +462,48 @@ static void w4a8_mls_launch(
             if (fast_math) launch_dec1w(w4a8_mls_decode_1w_kernel<true>);
             else           launch_dec1w(w4a8_mls_decode_1w_kernel<false>);
         } else {
+            // BK=128 2-deep prefetch keeps 32 KiB/CTA of B loads in-flight:
+            //   - Small/medium epr (<=16 blocks/rank: DRAFT, VERIFY, V4.2, EP32): 2 CTAs/CU
+            //     avoids TCP/L2 thrashing & idle tail-CTA atomic contention (-10-25us vs 3-4/CU).
+            //   - Large epr (>16 blocks/rank: EP8 epr=48, TARGET epr=56): 3 CTAs/CU hits the
+            //     HBM-saturation vs L2-residency sweet spot (beats both 2/CU and 4/CU).
+            const int64_t est_blks = int64_t(epr) *
+                std::max<int64_t>(1ll, (int64_t(T) * num_topk + int64_t(epr) * 128ll - 1ll) /
+                                       (int64_t(epr) * 128ll));
+            const int target_occ = (est_blks <= 16ll) ? 2 : 3;
             auto launch_dec4w = [&](auto kernel_fn) {
                 int occ = 0;
                 mls_hip_check(hipOccupancyMaxActiveBlocksPerMultiprocessor(&occ, kernel_fn, 256, 0));
                 if (occ < 1) occ = 1;
-                // Cap at 4 4-wave CTAs/CU (4 waves/SIMD): saturates HBM BW while avoiding
-                // extra L2 atomic contention & cache thrashing at 6 CTAs/CU (+10-28us across T=1..256).
-                const int cap_occ = std::min(occ, 4);
+                const int cap_occ = std::min(occ, target_occ);
                 const int grid = (dec_grid_ovr > 0) ? dec_grid_ovr : (cap_occ * num_cu);
                 kernel_fn<<<grid, 256, 0, stream>>>(P);
                 mls_hip_check(hipGetLastError());
             };
             if (use_bf16) {
-                if (fast_math) launch_dec4w(w4a8_mls_decode_4w_kernel<true, true>);
-                else           launch_dec4w(w4a8_mls_decode_4w_kernel<true, false>);
+                if (!fast_math) {
+                    launch_dec4w(w4a8_mls_decode_4w_kernel<0, 0, 0, true, false>);
+                } else if (!force_generic && is_v41 && num_topk == 6) {
+                    launch_dec4w(w4a8_mls_decode_4w_kernel<5120, 2304, 6, true, true>);
+                } else if (!force_generic && is_v41) {
+                    launch_dec4w(w4a8_mls_decode_4w_kernel<5120, 2304, 3, true, true>);
+                } else if (!force_generic && is_v42) {
+                    launch_dec4w(w4a8_mls_decode_4w_kernel<6144, 2048, 8, true, true>);
+                } else {
+                    launch_dec4w(w4a8_mls_decode_4w_kernel<0, 0, 0, true, true>);
+                }
             } else {
-                if (fast_math) launch_dec4w(w4a8_mls_decode_4w_kernel<false, true>);
-                else           launch_dec4w(w4a8_mls_decode_4w_kernel<false, false>);
+                if (!fast_math) {
+                    launch_dec4w(w4a8_mls_decode_4w_kernel<0, 0, 0, false, false>);
+                } else if (!force_generic && is_v41 && num_topk == 6) {
+                    launch_dec4w(w4a8_mls_decode_4w_kernel<5120, 2304, 6, false, true>);
+                } else if (!force_generic && is_v41) {
+                    launch_dec4w(w4a8_mls_decode_4w_kernel<5120, 2304, 3, false, true>);
+                } else if (!force_generic && is_v42) {
+                    launch_dec4w(w4a8_mls_decode_4w_kernel<6144, 2048, 8, false, true>);
+                } else {
+                    launch_dec4w(w4a8_mls_decode_4w_kernel<0, 0, 0, false, true>);
+                }
             }
         }
         return;
@@ -561,12 +587,18 @@ static pybind11::dict w4a8_mls_query_occupancy() {
     q("generic_bm96_fm1",     w4a8_mls_fused_kernel<0,    0,    0, 0, true,  true>);
     q("generic_sched1_fm1",   w4a8_mls_fused_kernel<0,    0,    0, 1, false, true>);
     q("generic_sched0_fm0",   w4a8_mls_fused_kernel<0,    0,    0, 0, false, false>);
-    q("decode_1w_fm1",        w4a8_mls_decode_1w_kernel<true>,  64);
-    q("decode_1w_fm0",        w4a8_mls_decode_1w_kernel<false>, 64);
-    q("decode_4w_bf16_fm1",   w4a8_mls_decode_4w_kernel<true,  true>,  256);
-    q("decode_4w_bf16_fm0",   w4a8_mls_decode_4w_kernel<true,  false>, 256);
-    q("decode_4w_i8_fm1",     w4a8_mls_decode_4w_kernel<false, true>,  256);
-    q("decode_4w_i8_fm0",     w4a8_mls_decode_4w_kernel<false, false>, 256);
+    q("decode_1w_fm1",             w4a8_mls_decode_1w_kernel<true>,  64);
+    q("decode_1w_fm0",             w4a8_mls_decode_1w_kernel<false>, 64);
+    q("decode_4w_v41_bf16_fm1",    w4a8_mls_decode_4w_kernel<5120, 2304, 6, true,  true>,  256);
+    q("decode_4w_v41_k3_bf16_fm1", w4a8_mls_decode_4w_kernel<5120, 2304, 3, true,  true>,  256);
+    q("decode_4w_v42_bf16_fm1",    w4a8_mls_decode_4w_kernel<6144, 2048, 8, true,  true>,  256);
+    q("decode_4w_v41_i8_fm1",      w4a8_mls_decode_4w_kernel<5120, 2304, 6, false, true>,  256);
+    q("decode_4w_v41_k3_i8_fm1",   w4a8_mls_decode_4w_kernel<5120, 2304, 3, false, true>,  256);
+    q("decode_4w_v42_i8_fm1",      w4a8_mls_decode_4w_kernel<6144, 2048, 8, false, true>,  256);
+    q("decode_4w_bf16_fm1",        w4a8_mls_decode_4w_kernel<0,    0,    0, true,  true>,  256);
+    q("decode_4w_bf16_fm0",        w4a8_mls_decode_4w_kernel<0,    0,    0, true,  false>, 256);
+    q("decode_4w_i8_fm1",          w4a8_mls_decode_4w_kernel<0,    0,    0, false, true>,  256);
+    q("decode_4w_i8_fm0",          w4a8_mls_decode_4w_kernel<0,    0,    0, false, false>, 256);
     return d;
 }
 

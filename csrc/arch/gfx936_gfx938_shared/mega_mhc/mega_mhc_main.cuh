@@ -258,27 +258,28 @@ namespace deepgemm::mega_mhc
   #pragma unroll
           for (int j = 0; j < kNumRoutes; ++j)
           {
+            convert_bf16_rne<4, f32_to_bf16_rne_fast>(
+                [&](int i) {
+                  float v;
+                  if constexpr (kFirst)
+                    v = zpart[j][i];
+                  else
+                  {
+                    // 固定 FMA 累加顺序，保证 Z 的 BF16 舍入一致：先算 comb0*r0，
+                    // 再把它融进 fma(post, x)，后续 route 依次累加。
+                    v = __builtin_fmaf(post[j], bf16_bits_to_f32(xv[i]),
+                                       comb[0][j] * bf16_bits_to_f32(rv[0][i]));
   #pragma unroll
-            for (int i = 0; i < 4; ++i)
-            {
-              float v;
-              if constexpr (kFirst)
-                v = zpart[j][i];
-              else
-              {
-                // 固定 FMA 累加顺序，保证 Z 的 BF16 舍入一致：先算 comb0*r0，
-                // 再把它融进 fma(post, x)，后续 route 依次累加。
-                v = __builtin_fmaf(post[j], bf16_bits_to_f32(xv[i]),
-                                   comb[0][j] * bf16_bits_to_f32(rv[0][i]));
-  #pragma unroll
-                for (int r = 1; r < kNumRoutes; ++r)
-                  v = __builtin_fmaf(comb[r][j], bf16_bits_to_f32(rv[r][i]), v);
-              }
-              const uint16_t bits = f32_to_bf16_rne_fast(v);
-              zb[j].s[i] = bits;
-              const float zr = bf16_bits_to_f32(bits);
-              sqr_acc += zr * zr;
-            }
+                    for (int r = 1; r < kNumRoutes; ++r)
+                      v = __builtin_fmaf(comb[r][j], bf16_bits_to_f32(rv[r][i]), v);
+                  }
+                  return v;
+                },
+                [&](int i, uint16_t bits) {
+                  zb[j].s[i] = bits;
+                  const float zr = bf16_bits_to_f32(bits);
+                  sqr_acc += zr * zr;
+                });
             zbuf[j] = __builtin_bit_cast(u32x2, zb[j].v);
             if constexpr (kFirst)
             {
@@ -290,18 +291,19 @@ namespace deepgemm::mega_mhc
           if (is_shifted)
           {
             Bf16x4Bits u;
+            convert_bf16_rne<4, f32_to_bf16_rne_fast>(
+                [&](int i) {
+                  float v = 0.0f;
   #pragma unroll
-            for (int i = 0; i < 4; ++i)
-            {
-              float v = 0.0f;
-  #pragma unroll
-              for (int j = 0; j < kNumRoutes; ++j)
-                v += pre[j] * bf16_bits_to_f32(zb[j].s[i]);
-              const uint16_t bits = f32_to_bf16_rne_fast(v);
-              u.s[i] = bits;
-              const float ur = bf16_bits_to_f32(bits);
-              squ_acc += ur * ur;
-            }
+                  for (int j = 0; j < kNumRoutes; ++j)
+                    v += pre[j] * bf16_bits_to_f32(zb[j].s[i]);
+                  return v;
+                },
+                [&](int i, uint16_t bits) {
+                  u.s[i] = bits;
+                  const float ur = bf16_bits_to_f32(bits);
+                  squ_acc += ur * ur;
+                });
             uval = __builtin_bit_cast(u32x2, u.v);
           }
         }

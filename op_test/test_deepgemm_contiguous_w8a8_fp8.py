@@ -186,7 +186,7 @@ def test_m_grouped_prefill_down_fp8_contiguous(warmup_iters=10, acc_check=True) 
 
 
 @pytest.mark.parametrize("boundary", ["a_4gib", "b_4gib"])
-@pytest.mark.parametrize("mode", [1000, 1002, 1003])
+@pytest.mark.parametrize("mode", [1000])
 def test_pair32_addressing_fp8(boundary, mode):
     """Regress aggregate A >4 GiB and B >2/4 GiB without a huge CPU GEMM.
 

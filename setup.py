@@ -28,7 +28,12 @@ COMMON_SOURCES = [
 WRAPPER_SOURCES = sorted(glob.glob('./csrc/arch/wrapper/*.cu'))
 
 GFX936_GFX938_SHARED_SOURCES = [
+    './csrc/arch/gfx936_gfx938_shared/mega_mhc/mega_mhc_main_m1_h64.cu',
+    './csrc/arch/gfx936_gfx938_shared/mega_mhc/mega_mhc_multi_frame.cu',
+    './csrc/arch/gfx936_gfx938_shared/mega_mhc/mega_mhc_main_m16_full_h_fused.cu',
+    './csrc/arch/gfx936_gfx938_shared/mega_mhc/mega_mhc_reduce_wide.cu',
     './csrc/arch/gfx936_gfx938_shared/mqa_logits/mqa_logits_bf16_fp4.cu',
+    './csrc/arch/gfx936_gfx938_shared/mqa_logits/mqa_logits_mx.cu',
     './csrc/arch/gfx936_gfx938_shared/mqa_logits/mqa_logits_bf16.cu',
     './csrc/arch/gfx936_gfx938_shared/mqa_logits/mqa_logits_int8.cu',
     './csrc/arch/gfx936_gfx938_shared/asm_m_grouped_w16a16_gemm_nt_contiguous.cu',
@@ -47,6 +52,7 @@ GFX936_GFX938_SHARED_SOURCES = [
     './csrc/arch/gfx936_gfx938_shared/w8a16_linear.cu',
     './csrc/arch/gfx936/paged_mqa_logits/paged_mqa_logits_prefill.cu',
     './csrc/arch/gfx936_gfx938_shared/paged_mqa_logits/paged_mqa_logits_fp4.cu',
+    './csrc/arch/gfx936_gfx938_shared/paged_mqa_logits/paged_mqa_logits_fp4_row_reuse.cu',
     './csrc/arch/gfx936_gfx938_shared/paged_mqa_logits/paged_mqa_logits.cu',
     './csrc/arch/gfx936_gfx938_shared/paged_mqa_logits/paged_sparse_mqa.cu',
     './csrc/arch/gfx936_gfx938_shared/paged_mqa_logits/paged_mqa_logits_sparse.cu',
@@ -86,14 +92,12 @@ GFX936_SOURCES = [
     './csrc/arch/gfx936/wfp4a16_masked_launch.cu',
     './csrc/arch/gfx936/tf32_hc_prenorm_gemm.cu',
     './csrc/arch/gfx936/mega_mhc/mega_mhc.cu',
-    './csrc/arch/gfx936/mega_mhc/mega_mhc_main_m1_h64.cu',
-    './csrc/arch/gfx936/mega_mhc/mega_mhc_multi_frame.cu',
-    './csrc/arch/gfx936/mega_mhc/mega_mhc_reduce_wide.cu',
 ]
 
 
 GFX938_SOURCES = [
     './csrc/arch/gfx938/mqa_logits/mqa_logits_fp8.cu',
+    './csrc/arch/gfx938/mqa_logits/mqa_logits_mx_fp8.cu',
     './csrc/arch/gfx938/paged_mqa_logits/paged_sparse_mqa_fp8.cu',
     './csrc/arch/gfx938/paged_mqa_logits/paged_mqa_logits_prefill_fp8.cu',
     './csrc/arch/gfx938/paged_mqa_logits/paged_mqa_logits_grouped_sparse_fp8.cu',
@@ -116,7 +120,7 @@ GFX938_SOURCES = [
     './csrc/arch/gfx938/m_grouped_fp8_gemm_nt_masked_pair32_v2.cu',
     './csrc/arch/gfx938/m_grouped_fp8_gemm_nt_masked_fused.cu',
     './csrc/arch/gfx938/m_grouped_fp8_gemm_nt_contiguous_wasp_pair32_v2.cu',
-    './csrc/arch/gfx938/mega_mhc.cu',
+    './csrc/arch/gfx938/mega_mhc/mega_mhc.cu',
 ]
 
 SOURCE_SCAN_PATTERNS = [

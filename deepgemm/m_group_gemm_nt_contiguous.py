@@ -8,7 +8,6 @@ from .group_gemm_weight_pack import (
     _get_current_gfx_arch,
     _resolve_shuffle_unique,
 )
-from .configs.w8a8_contiguous import select_w8a8_contiguous_mode
 from .configs.contiguous import (
     DEFAULT_W4A8_CONTIG_CONFIG,
     resolve_contiguous_hipc_config,
@@ -60,10 +59,11 @@ def m_grouped_w4a8_gemm_nt_contiguous_hipc(
 ) -> torch.Tensor:
     """Run contiguous W4A8 GEMM with K-packed HIPC weights and B scales /16.
 
-    Mode 1006 is the default and requires expert segments padded to 128
-    rows, with a valid prefix followed by m_indices=-1 padding. It selects
-    16/32/64/128 rows per tile on the device and supports BF16 output.
-    Pass config={"MODE": 1002} to select the original implementation.
+    Only BF16 output is supported. MODE 1006 (default) and MODE 1002
+    use the same WASP kernel on each architecture. Pad each expert to
+    a multiple of 128 rows with valid rows first and m_indices=-1 last.
+    On gfx92a, N and K must be multiples of 256 and 128, respectively.
+    On gfx936 and gfx938, N and K must be multiples of 512 and 64.
     """
     input, a_scale = a
     b_qweight, b_scale = b
@@ -87,6 +87,8 @@ def m_grouped_w4a8_gemm_nt_contiguous_hipc(
         m_indices = m_indices.to(torch.int32)
     if PRINT_SIZE_ENABLED:
         block_m, block_n, n_loop_num = (128, 512, 1) if mode == 1006 else (64, 128, 4)
+        if _get_current_gfx_arch() == "gfx92a":
+            block_m, block_n, n_loop_num = (128, 256, 1)
         print_contiguous_size(
             "m_grouped_w4a8_gemm_nt_contiguous_hipc",
             input,
@@ -222,22 +224,14 @@ def m_grouped_fp8_gemm_nt_contiguous_wasp_pair32_v2(
     m_indices: torch.Tensor,
     config: Optional[Dict[str, Any]] = None,
 ) -> torch.Tensor:
-    """Run a persistent gfx938 pair32_v2 FP8 kernel.
-
-    With no explicit MODE, select from JSON tables using total M.
-    MODE 1000: BM256/BN256; 1001: BM128/BN256;
-    1002: BM128/BN384. Expert segments must align to the selected BM.
-    """
+    """Run gfx938 FP8 MODE 1000 with each expert padded to 256 rows."""
     input, a_scale = a
     b_qweight, b_scale = b
 
     if config is not None and 'MODE' in config:
         mode = config['MODE']
     else:
-        mode = select_w8a8_contiguous_mode(
-            input.size(0), output.size(1), input.size(1),
-            experts=b_qweight.size(0), device=input.device,
-        )
+        mode = 1000
 
     op.m_grouped_fp8_gemm_nt_contiguous_wasp_pair32_v2(
         input,

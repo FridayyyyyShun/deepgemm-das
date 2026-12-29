@@ -433,13 +433,15 @@ namespace deepgemm::mega_mhc
 #pragma unroll
       for (int i = 0; i < 8; ++i) zb.s[i] = 0;
       auto finish_pair = [&](int base_i) {
-#pragma unroll
-        for (int k = 0; k < 2; ++k)
-        {
-          const int i = base_i + k;
-          const float v = __builtin_fmaf(c3, rv[i], mix[i]);
-          zb.s[i] = f32_to_bf16_rne_fast(v);
-        }
+        convert_bf16_rne<2, f32_to_bf16_rne_fast>(
+            [&](int k) {
+              const int i = base_i + k;
+              const float v = __builtin_fmaf(c3, rv[i], mix[i]);
+              return v;
+            },
+            [&](int k, uint16_t bits) {
+              zb.s[base_i + k] = bits;
+            });
       };
       // 已完成的 Z 元素 → 紧随其后的 Fn 发射；H32 片没有第二个 Fn 块（F1）。
       finish_pair(0);
@@ -613,14 +615,15 @@ namespace deepgemm::mega_mhc
           // 未归一化 U 的 BF16 RNE 与平方和（RNE 之后）。
           Bf16x8Bits ub;
           float su = 0.0f;
-#pragma unroll
-          for (int i = 0; i < 8; ++i)
-          {
-            const uint16_t bits = f32_to_bf16_rne_fast(uacc[i]);
-            ub.s[i] = bits;
-            const float ur = bf16_bits_to_f32(bits);
-            su = __builtin_fmaf(ur, ur, su);
-          }
+          convert_bf16_rne<8, f32_to_bf16_rne_fast>(
+              [&](int i) {
+                return uacc[i];
+              },
+              [&](int i, uint16_t bits) {
+                ub.s[i] = bits;
+                const float ur = bf16_bits_to_f32(bits);
+                su = __builtin_fmaf(ur, ur, su);
+              });
           uraw = __builtin_bit_cast(u32x4, ub.v);
           if (data_lane) buf_store_x4(uraw, u_rsrc, x_soff, data_voff);
           su = dpp_row_add<1>(su);

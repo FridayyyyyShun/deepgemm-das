@@ -8,84 +8,18 @@
 
 #include "mega_mhc_common.cuh"
 #include "mega_mhc_math.cuh"
+#include "mega_mhc_fp8.cuh"
 
 namespace deepgemm::mega_mhc
 {
   // ---- 默认 reduce 路径的输出收尾 ----
 
-#if defined(__gfx938__)
-  __device__ __forceinline__ uint32_t pack_scaled_fp8(const uint16_t *bf16_y, float inv)
-  {
-    const float a = bf16_bits_to_f32(bf16_y[0]) * inv;
-    const float b = bf16_bits_to_f32(bf16_y[1]) * inv;
-    const float c = bf16_bits_to_f32(bf16_y[2]) * inv;
-    const float d = bf16_bits_to_f32(bf16_y[3]) * inv;
-    // 缩放因子向上取整，使缩放后的有限值不超过 448。
-    // 非有限 BF16 值使用软件转换，保留 NaN 的符号位。
-    if (((bf16_y[0] & 0x7f80u) != 0x7f80u) &&
-        ((bf16_y[1] & 0x7f80u) != 0x7f80u) &&
-        ((bf16_y[2] & 0x7f80u) != 0x7f80u) &&
-        ((bf16_y[3] & 0x7f80u) != 0x7f80u))
-    {
-      const int lo = __builtin_hcu_cvt_pk_fp8_f32(a, b, 0, false);
-      return __builtin_bit_cast(uint32_t, __builtin_hcu_cvt_pk_fp8_f32(c, d, lo, true));
-    }
-    return static_cast<uint32_t>(f32_to_e4m3fn(a)) |
-           (static_cast<uint32_t>(f32_to_e4m3fn(b)) << 8) |
-           (static_cast<uint32_t>(f32_to_e4m3fn(c)) << 16) |
-           (static_cast<uint32_t>(f32_to_e4m3fn(d)) << 24);
-  }
-#endif
-
-  // 将每个 lane 的 8 个 BF16 舍入值量化，并汇集 4 个缩放字节。
-  // 公式（每 32 元素 = 4 lane × 8 elem 一组）：
-  //   amax = max(max(|y|), 1e-4)，scale = ceil_ue8m0(amax / 448)，y_fp8 = e4m3fn(y / scale)
-  //   每 128 元素（16 lane）将 4 个 UE8M0 指数打包为 1 个 uint32_t SF。
   __device__ __forceinline__ uint32_t quantize_fp8_word(
       uint8_t *dest, const uint16_t *out, int lane)
   {
-    float amax = fabsf(bf16_bits_to_f32(out[0]));
-#pragma unroll
-    for (int e = 1; e < 8; ++e)
-      amax = fmaxf(amax, fabsf(bf16_bits_to_f32(out[e])));
-#if defined(__gfx938__) || defined(__gfx936__)
-    // 四路置换交换的 lane 与 XOR-1、XOR-2 相同。
-    amax = fmaxf(amax, __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(
-        __builtin_bit_cast(int, amax), 0xb1, 0xf, 0xf, true)));
-    amax = fmaxf(amax, __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(
-        __builtin_bit_cast(int, amax), 0x4e, 0xf, 0xf, true)));
-#else
-    amax = fmaxf(amax, __shfl_xor(amax, 1));
-    amax = fmaxf(amax, __shfl_xor(amax, 2));
-#endif
-    amax = fmaxf(amax, 1e-4f);
-    const uint8_t exp = bf16_amax_to_ue8m0_exponent(amax);
-    const float inv = ue8m0_inverse_scale(exp);
-#if defined(__gfx938__)
-    const uint2 v8 = make_uint2(pack_scaled_fp8(out, inv), pack_scaled_fp8(out + 4, inv));
-#else
-    uint32_t q0 = 0;
-    uint32_t q1 = 0;
-#pragma unroll
-    for (int e = 0; e < 4; ++e)
-    {
-      q0 |= static_cast<uint32_t>(f32_to_e4m3fn(bf16_bits_to_f32(out[e]) * inv)) << (8 * e);
-      q1 |= static_cast<uint32_t>(f32_to_e4m3fn(bf16_bits_to_f32(out[e + 4]) * inv)) << (8 * e);
-    }
-    const uint2 v8 = make_uint2(q0, q1);
-#endif
-    *reinterpret_cast<uint2 *>(dest) = v8;
-    uint32_t word = static_cast<uint32_t>(exp) << (8 * ((lane & 15) / 4));
-#if defined(__gfx938__) || defined(__gfx936__)
-    // 先合并相隔 8 个 lane 的分组，再按 4 个 lane 轮转，汇集 4 个指数字节。
-    word |= __builtin_bit_cast(uint32_t, __builtin_amdgcn_mov_dpp(
-        __builtin_bit_cast(int, word), 0x128, 0xf, 0xf, true));
-    word |= __builtin_bit_cast(uint32_t, __builtin_amdgcn_mov_dpp(
-        __builtin_bit_cast(int, word), 0x124, 0xf, 0xf, true));
-#else
-    word |= __shfl_xor(word, 4);
-    word |= __shfl_xor(word, 8);
-#endif
+    uint2 encoded;
+    const uint32_t word = encode_fp8_word(encoded, out, lane);
+    *reinterpret_cast<uint2 *>(dest) = encoded;
     return word;
   }
 
@@ -134,6 +68,80 @@ namespace deepgemm::mega_mhc
     {
       for (int h0 = start; h0 < hidden; h0 += kStride)
         body(h0);
+    }
+  }
+
+  // 与 f32_to_bf16_rne_bits 逐位一致，但把 NaN/Inf 特判改为 VALU 选择，
+  // 避免每 8 个元素生成一批 s_and_saveexec/s_or_b64 分支指令（Shifted BF16 reduce
+  // 的 SALUBusy 主要来自这些逐元素分支）。
+  __device__ __forceinline__ uint16_t f32_to_bf16_rne_bits_select(float x)
+  {
+    const uint32_t bits = __builtin_bit_cast(uint32_t, x);
+    const uint32_t lsb = (bits >> 16) & 1u;
+    const uint32_t rounded = bits + 0x7fffu + lsb;
+    const uint32_t nan_bits = bits | ((bits & 0xffffu) ? 0x10000u : 0u);
+    const uint32_t out = ((bits & 0x7f800000u) == 0x7f800000u) ? nan_bits : rounded;
+    return static_cast<uint16_t>(out >> 16);
+  }
+
+  // Shifted BF16-only RMSNorm 的 aligned 路径：把多轮的 u/w 读先一次发出，
+  // 让多个 16 B 请求同时在飞，随后逐轮计算并写回 y_bf16。
+  template <int kRounds, int kBatch, int kWorkers>
+  __device__ __forceinline__ void shifted_norm_prefetch_aligned(
+      bf16 *row_base, const bf16 *weight, int hidden, int tid, float norm_scale,
+      float rmsnorm_scale)
+  {
+    static_assert(kRounds > 0 && kBatch > 0);
+    constexpr int kStride = kWorkers * kReduceVectorWidth;
+    const int start = tid * kReduceVectorWidth;
+    bf16x8 u_buf[kBatch];
+    bf16x8 w_buf[kBatch];
+    union PackedBf16
+    {
+      bf16x8 vector;
+      uint16_t bits[8];
+    };
+#pragma unroll
+    for (int r = 0; r < kRounds; r += kBatch)
+    {
+#pragma unroll
+      for (int j = 0; j < kBatch; ++j)
+      {
+        const int rr = r + j;
+        if (rr < kRounds)
+        {
+          const int h0 = start + rr * kStride;
+          if (rr < kRounds - 1 || h0 < hidden)
+          {
+            u_buf[j] = *reinterpret_cast<const bf16x8 *>(row_base + h0);
+            w_buf[j] = *reinterpret_cast<const bf16x8 *>(weight + h0);
+          }
+        }
+      }
+      asm volatile("" ::: "memory");
+#pragma unroll
+      for (int j = 0; j < kBatch; ++j)
+      {
+        const int rr = r + j;
+        if (rr < kRounds)
+        {
+          const int h0 = start + rr * kStride;
+          if (rr < kRounds - 1 || h0 < hidden)
+          {
+            PackedBf16 u, w, out;
+            u.vector = u_buf[j];
+            w.vector = w_buf[j];
+#pragma unroll
+            for (int e = 0; e < 8; ++e)
+            {
+              const float uf = bf16_bits_to_f32(u.bits[e]);
+              const float wf = bf16_bits_to_f32(w.bits[e]);
+              out.bits[e] = f32_to_bf16_rne_bits_select((uf * norm_scale) * (wf * rmsnorm_scale));
+            }
+            *reinterpret_cast<bf16x8 *>(row_base + h0) = out.vector;
+          }
+        }
+      }
     }
   }
 
@@ -207,19 +215,18 @@ namespace deepgemm::mega_mhc
   //   阶段 3：确定 norm_scale（Normal 模式先做残差 collapse 算 U 并归约 sq_u）
   //   阶段 4：执行 RMSNorm，按需写回 y_bf16 及寄存器直连 FP8 量化 / SF 写回
   template <bool kShifted, bool kEmitFp8, PartialMode kPartial, int kRounds, bool kGateOnly = false,
-            int kWorkers = kNumThreads>
+            int kWorkers = kNumThreads, bool kNormalSplit = false>
   __device__ __forceinline__ void epilogue_one_token(const ReduceParams &p, int t, int tid,
                                      float *l_mix, float *l_pre, float *l_sq,
-                                     float *l_red, float *l_part, float *l_comb)
+                                     float *l_red, float *l_part, float *l_comb, int split = 0)
   {
     constexpr bool kWideCta = kWorkers == kWideReduceThreads;
     static_assert(kWorkers == kNumThreads ||
                   (kWideCta && ((!kShifted && kRounds > 0) || (kShifted && kGateOnly))));
+    static_assert(!kNormalSplit || (!kShifted && kWideCta));
     constexpr int kWaves = kWorkers / 64;
     constexpr bool kGroupedPartial = kPartial == PartialMode::Grouped;
-#if defined(__gfx938__)
-    constexpr bool kOverlapShiftedFp8 = kShifted && kEmitFp8;
-#elif defined(__gfx936__)
+#if defined(__gfx938__) || defined(__gfx936__)
     // 固定 H 的 Grouped CTA 将重叠调度与 LDS 预留配合使用。
     constexpr bool kOverlapShiftedFp8 = kShifted && kEmitFp8 && kGroupedPartial && kRounds > 0;
 #else
@@ -227,8 +234,12 @@ namespace deepgemm::mega_mhc
 #endif
     constexpr bool kShiftedWaveInputs = (kShifted && !kEmitFp8) || kOverlapShiftedFp8;
     constexpr bool kNormalWaveInputs = !kShifted && !kEmitFp8 && kGroupedPartial;
-    constexpr bool kRegisterU = !kShifted && kRounds > 0;
+    // Normal Split-H 不把 U 缓存在寄存器里：每个 CTA 只写回自己分片，再在主循环后读回。
+    constexpr bool kRegisterU = !kShifted && kRounds > 0 && !kNormalSplit;
+    constexpr bool kUseDppRms = kRegisterU || kNormalSplit;
     const int hidden = p.hidden;
+    const int split_begin = kNormalSplit ? split * p.normal_split_width : 0;
+    const int split_end = kNormalSplit ? split_begin + p.normal_split_width : hidden;
     // ==== 阶段 1：跨 split 归约 partial[t, 0..num_slots-1, 0..25] ====
     // 对应公式：
     //   mix[o] = sum_s partial[t, s, o]  (o = 0..23，即 (Z @ Fn^T)[t, o])
@@ -357,6 +368,14 @@ namespace deepgemm::mega_mhc
         if (((reinterpret_cast<uintptr_t>(p.u_io) |
               reinterpret_cast<uintptr_t>(p.rmsnorm_weight)) & 15) == 0)
         {
+          if constexpr (kRounds > 3)
+          {
+            shifted_norm_prefetch_aligned<kRounds, kRounds,
+                                          kNumThreads - kReduceGateThreads>(
+                p.u_io + y_row, p.rmsnorm_weight, hidden, tid - kReduceGateThreads, norm_scale,
+                p.rmsnorm_scale);
+          }
+          else
           run_hidden_rounds<kRounds, kNumThreads - kReduceGateThreads>(tid - kReduceGateThreads, hidden, [&](int h0) {
             bf16 *row = p.u_io + y_row + h0;
             union PackedBf16
@@ -367,13 +386,15 @@ namespace deepgemm::mega_mhc
             PackedBf16 u, w, out;
             u.vector = *reinterpret_cast<const bf16x8 *>(row);
             w.vector = *reinterpret_cast<const bf16x8 *>(p.rmsnorm_weight + h0);
-#pragma unroll
-            for (int e = 0; e < 8; ++e)
-            {
-              const float uf = bf16_bits_to_f32(u.bits[e]);
-              const float wf = bf16_bits_to_f32(w.bits[e]);
-              out.bits[e] = f32_to_bf16_rne_bits((uf * norm_scale) * (wf * p.rmsnorm_scale));
-            }
+            convert_bf16_rne<8, f32_to_bf16_rne_bits_select>(
+                [&](int e) {
+                  const float uf = bf16_bits_to_f32(u.bits[e]);
+                  const float wf = bf16_bits_to_f32(w.bits[e]);
+                  return (uf * norm_scale) * (wf * p.rmsnorm_scale);
+                },
+                [&](int e, uint16_t bits) {
+                  out.bits[e] = bits;
+                });
             *reinterpret_cast<bf16x8 *>(row) = out.vector;
           });
         }
@@ -387,13 +408,15 @@ namespace deepgemm::mega_mhc
               Bf16x4Bits u, w, out;
               u.v = *reinterpret_cast<const bf16x4 *>(row + j * 4);
               w.v = *reinterpret_cast<const bf16x4 *>(p.rmsnorm_weight + h0 + j * 4);
-#pragma unroll
-              for (int e = 0; e < 4; ++e)
-              {
-                const float uf = bf16_bits_to_f32(u.s[e]);
-                const float wf = bf16_bits_to_f32(w.s[e]);
-                out.s[e] = f32_to_bf16_rne_bits((uf * norm_scale) * (wf * p.rmsnorm_scale));
-              }
+              convert_bf16_rne<4, f32_to_bf16_rne_bits_select>(
+                  [&](int e) {
+                    const float uf = bf16_bits_to_f32(u.s[e]);
+                    const float wf = bf16_bits_to_f32(w.s[e]);
+                    return (uf * norm_scale) * (wf * p.rmsnorm_scale);
+                  },
+                  [&](int e, uint16_t bits) {
+                    out.s[e] = bits;
+                  });
               *reinterpret_cast<bf16x4 *>(row + j * 4) = out.v;
             }
           });
@@ -426,14 +449,15 @@ namespace deepgemm::mega_mhc
       for (int j = 0; j < kNumRoutes; ++j)
         wave_pre[j] = __shfl(pre, kCombLanes + j);
 
-      if (tid < kCombLanes)
+      if (tid < kCombLanes && (!kNormalSplit || split == 0))
       {
         const int o = tid + 2 * kNumRoutes;
         const float logit = my_sum * rstd * p.mix_scales[2] + p.mix_bases[o];
         p.new_comb_mix[t * kCombLanes + tid] =
             sinkhorn_wave_value<>(logit, p.num_sinkhorn_iters, p.sinkhorn_eps);
       }
-      else if (tid >= kCombLanes + kNumRoutes && tid < kNumHCOutputs)
+      else if (tid >= kCombLanes + kNumRoutes && tid < kNumHCOutputs &&
+               (!kNormalSplit || split == 0))
       {
         const int o = tid - kCombLanes;
         const float logit = my_sum * rstd * p.mix_scales[1] + p.mix_bases[o];
@@ -459,8 +483,9 @@ namespace deepgemm::mega_mhc
         }
         else if (o < 2 * kNumRoutes)
         {
-          p.new_post_mix[t * kNumRoutes + (o - kNumRoutes)] =
-              sigmoidf_exact(logit) * p.hc_post_scale;
+          if (!kNormalSplit || split == 0)
+            p.new_post_mix[t * kNumRoutes + (o - kNumRoutes)] =
+                sigmoidf_exact(logit) * p.hc_post_scale;
         }
         else
         {
@@ -468,7 +493,7 @@ namespace deepgemm::mega_mhc
         }
       }
       __syncthreads();
-      if (tid < kNumRoutes * kNumRoutes)
+      if (tid < kNumRoutes * kNumRoutes && (!kNormalSplit || split == 0))
       {
         // 每个 lane 处理4×4矩阵的一个元素；行内 xor=1/2，列内 xor=4/8。
         sinkhorn_lanes<>(l_comb, p.num_sinkhorn_iters, p.sinkhorn_eps, tid);
@@ -534,36 +559,37 @@ namespace deepgemm::mega_mhc
           z1[j].v = *reinterpret_cast<const bf16x4 *>(src + 4);
         }
         uint16_t out[kVec];
+        convert_bf16_rne<kVec, f32_to_bf16_rne_bits>(
+            [&](int e) {
+              const int half = e / 4;
+              const int idx = e % 4;
+              float v = 0.0f;
 #pragma unroll
-        for (int e = 0; e < kVec; ++e)
-        {
-          const int half = e / 4;
-          const int idx = e % 4;
-          float v = 0.0f;
-#pragma unroll
-          for (int j = 0; j < kNumRoutes; ++j)
-          {
-            const float z = bf16_bits_to_f32(half == 0 ? z0[j].s[idx] : z1[j].s[idx]);
-            if constexpr (kNormalWaveInputs && kRegisterU)
-            {
-              // 展开隐藏维循环以在寄存器中保留 U 时，
-              // 沿用动态 Grouped 路径的折叠运算。
-              if (e == kVec - 1)
+              for (int j = 0; j < kNumRoutes; ++j)
               {
+                const float z = bf16_bits_to_f32(half == 0 ? z0[j].s[idx] : z1[j].s[idx]);
+                if constexpr (kNormalWaveInputs && kRounds > 0)
+                {
+                  // 展开隐藏维循环以在寄存器中保留 U 时，
+                  // 沿用动态 Grouped 路径的折叠运算。
+                  if (e == kVec - 1)
+                  {
 #pragma clang fp contract(off)
-                v += z * wave_pre[j];
+                    v += z * wave_pre[j];
+                  }
+                  else
+                    v = fmaf(z, wave_pre[j], v);
+                }
+                else
+                  v += z * (kNormalWaveInputs ? wave_pre[j] : l_pre[j]);
               }
-              else
-                v = fmaf(z, wave_pre[j], v);
-            }
-            else
-              v += z * (kNormalWaveInputs ? wave_pre[j] : l_pre[j]);
-          }
-          const uint16_t bits = f32_to_bf16_rne_bits(v);
-          out[e] = bits;
-          const float ur = bf16_bits_to_f32(bits);
-          local += ur * ur;
-        }
+              return v;
+            },
+            [&](int e, uint16_t bits) {
+              out[e] = bits;
+              const float ur = bf16_bits_to_f32(bits);
+              local += ur * ur;
+            });
         Bf16x4Bits lo4;
         Bf16x4Bits hi4;
 #pragma unroll
@@ -576,6 +602,15 @@ namespace deepgemm::mega_mhc
         {
           cached_u[round][0] = lo4.v;
           cached_u[round][1] = hi4.v;
+        }
+        else if constexpr (kNormalSplit)
+        {
+          if (h0 >= split_begin && h0 < split_end)
+          {
+            bf16 *dst = p.u_io + y_row + h0;
+            *reinterpret_cast<bf16x4 *>(dst) = lo4.v;
+            *reinterpret_cast<bf16x4 *>(dst + 4) = hi4.v;
+          }
         }
         else
         {
@@ -594,7 +629,7 @@ namespace deepgemm::mega_mhc
         // 每个 wave 发布一个求和结果。
         // 屏障后各 wave 计算同一个缩放因子，无需额外广播。
         // 动态 H 沿用 shuffle，避免 DPP 在小批量下的性能回退。
-        const float wave_sum = wave_rms_sum_lane0<kRegisterU>(local);
+        const float wave_sum = wave_rms_sum_lane0<kUseDppRms>(local);
         if ((tid & 63) == 0)
           l_red[tid / 64] = wave_sum;
         __syncthreads();
@@ -633,6 +668,11 @@ namespace deepgemm::mega_mhc
       const int64_t y_row = static_cast<int64_t>(t) * hidden;
       auto norm_round = [&](int h0, int round = 0)
       {
+        if constexpr (kNormalSplit)
+        {
+          if (h0 < split_begin || h0 >= split_end)
+            return;
+        }
         bf16 *row = nullptr;
         if (!kRegisterU || write_y)
           row = p.u_io + y_row + h0;
@@ -653,15 +693,17 @@ namespace deepgemm::mega_mhc
         w0.v = *reinterpret_cast<const bf16x4 *>(p.rmsnorm_weight + h0);
         w1.v = *reinterpret_cast<const bf16x4 *>(p.rmsnorm_weight + h0 + 4);
         uint16_t out[kVec];
-#pragma unroll
-        for (int e = 0; e < kVec; ++e)
-        {
-          const int half = e / 4;
-          const int idx = e % 4;
-          const float u = bf16_bits_to_f32(half == 0 ? u0.s[idx] : u1.s[idx]);
-          const float w = bf16_bits_to_f32(half == 0 ? w0.s[idx] : w1.s[idx]);
-          out[e] = f32_to_bf16_rne_bits((u * norm_scale) * (w * p.rmsnorm_scale));
-        }
+        convert_bf16_rne<kVec, f32_to_bf16_rne_bits>(
+            [&](int e) {
+              const int half = e / 4;
+              const int idx = e % 4;
+              const float u = bf16_bits_to_f32(half == 0 ? u0.s[idx] : u1.s[idx]);
+              const float w = bf16_bits_to_f32(half == 0 ? w0.s[idx] : w1.s[idx]);
+              return (u * norm_scale) * (w * p.rmsnorm_scale);
+            },
+            [&](int e, uint16_t bits) {
+              out[e] = bits;
+            });
         // Y 的写回只在 y_bf16 被请求时需要。
         if (write_y)
         {
@@ -805,34 +847,69 @@ namespace deepgemm::mega_mhc
 #pragma unroll
       for (int e = 0; e < kVec; ++e)
         weights[e] = bf16_bits_to_f32(w.s[e]) * p.rmsnorm_scale;
-      uint32_t words[kTokens];
-#pragma unroll
-      for (int k = 0; k < kTokens; ++k)
+      if constexpr (!kEmitFp8)
       {
-        const int row = first + k;
-        if (row >= p.num_tokens) break;
-        const int64_t offset = static_cast<int64_t>(row) * p.hidden + h0;
-        Bf16x8Bits u, out;
-        u.v = *reinterpret_cast<const bf16x8 *>(p.u_io + offset);
+        // BF16-only：先连续发出 4 个 token 的 U 加载（4x MLP），再统一算 RMSNorm 并写回。
+        Bf16x8Bits u[kTokens];
 #pragma unroll
-        for (int e = 0; e < kVec; ++e)
-          out.s[e] = f32_to_bf16_rne_bits((bf16_bits_to_f32(u.s[e]) * scales[k]) * weights[e]);
-        if (write_y)
-          *reinterpret_cast<bf16x8 *>(p.u_io + offset) = out.v;
-        if constexpr (kEmitFp8)
+        for (int k = 0; k < kTokens; ++k)
         {
-          words[k] = quantize_fp8_word(p.y_fp8 + offset, out.s, lane);
-          if (!wide_sf && element == 0)
-            store_sf_word(p, row, h0 / kHiddenPerSF, words[k]);
+          const int row = first + k;
+          if (row < p.num_tokens)
+          {
+            const int64_t offset = static_cast<int64_t>(row) * p.hidden + h0;
+            u[k].v = *reinterpret_cast<const bf16x8 *>(p.u_io + offset);
+          }
+        }
+#pragma unroll
+        for (int k = 0; k < kTokens; ++k)
+        {
+          const int row = first + k;
+          if (row >= p.num_tokens)
+            break;
+          const int64_t offset = static_cast<int64_t>(row) * p.hidden + h0;
+          Bf16x8Bits out;
+          convert_bf16_rne<kVec, f32_to_bf16_rne_bits_select>(
+              [&](int e) {
+                return (bf16_bits_to_f32(u[k].s[e]) * scales[k]) * weights[e];
+              },
+              [&](int e, uint16_t bits) { out.s[e] = bits; });
+          *reinterpret_cast<bf16x8 *>(p.u_io + offset) = out.v;
         }
       }
-      if constexpr (kEmitFp8)
+      else
       {
-        if (wide_sf && element == 0)
+        uint32_t words[kTokens];
+#pragma unroll
+        for (int k = 0; k < kTokens; ++k)
         {
-          const int64_t sf_offset = static_cast<int64_t>(h0 / kHiddenPerSF) * p.gemm_sf_stride1 + first;
-          *reinterpret_cast<uint4 *>(p.y_gemm_sf + sf_offset) =
-              make_uint4(words[0], words[1], words[2], words[3]);
+          const int row = first + k;
+          if (row >= p.num_tokens) break;
+          const int64_t offset = static_cast<int64_t>(row) * p.hidden + h0;
+          Bf16x8Bits u, out;
+          u.v = *reinterpret_cast<const bf16x8 *>(p.u_io + offset);
+          convert_bf16_rne<kVec, f32_to_bf16_rne_bits_select>(
+              [&](int e) {
+                return (bf16_bits_to_f32(u.s[e]) * scales[k]) * weights[e];
+              },
+              [&](int e, uint16_t bits) { out.s[e] = bits; });
+          if (write_y)
+            *reinterpret_cast<bf16x8 *>(p.u_io + offset) = out.v;
+          if constexpr (kEmitFp8)
+          {
+            words[k] = quantize_fp8_word(p.y_fp8 + offset, out.s, lane);
+            if (!wide_sf && element == 0)
+              store_sf_word(p, row, h0 / kHiddenPerSF, words[k]);
+          }
+        }
+        if constexpr (kEmitFp8)
+        {
+          if (wide_sf && element == 0)
+          {
+            const int64_t sf_offset = static_cast<int64_t>(h0 / kHiddenPerSF) * p.gemm_sf_stride1 + first;
+            *reinterpret_cast<uint4 *>(p.y_gemm_sf + sf_offset) =
+                make_uint4(words[0], words[1], words[2], words[3]);
+          }
         }
       }
     }
@@ -910,13 +987,15 @@ namespace deepgemm::mega_mhc
       Bf16x8Bits u, w, out;
       u.v = *reinterpret_cast<const bf16x8 *>(row + h0);
       w.v = *reinterpret_cast<const bf16x8 *>(p.rmsnorm_weight + h0);
-#pragma unroll
-      for (int e = 0; e < kVec; ++e)
-      {
-        const float uf = bf16_bits_to_f32(u.s[e]);
-        const float wf = bf16_bits_to_f32(w.s[e]);
-        out.s[e] = f32_to_bf16_rne_bits((uf * norm_scale) * (wf * p.rmsnorm_scale));
-      }
+      convert_bf16_rne<kVec, f32_to_bf16_rne_bits_select>(
+          [&](int e) {
+            const float uf = bf16_bits_to_f32(u.s[e]);
+            const float wf = bf16_bits_to_f32(w.s[e]);
+            return (uf * norm_scale) * (wf * p.rmsnorm_scale);
+          },
+          [&](int e, uint16_t bits) {
+            out.s[e] = bits;
+          });
       if (!kEmitFp8 || (p.flags & kOutputBf16Flag) != 0)
         *reinterpret_cast<bf16x8 *>(row + h0) = out.v;
       if constexpr (kEmitFp8)
@@ -969,6 +1048,29 @@ namespace deepgemm::mega_mhc
         p, blockIdx.x, threadIdx.x, l_mix, l_pre, l_sq, l_red, l_part, l_comb);
   }
 
+  // 小批量 Normal Split-H：每个 token 按 plan.splits 启动多个 CTA，各负责
+  // H/plan.splits 列的 RMSNorm 与可选 FP8 写回。每个 CTA 按与 Wide 相同的
+  // 线程映射重算完整 H 的 collapse 与平方和，使 norm_scale 及输出与单 CTA 路径逐位一致；
+  // 只有 blockIdx.y == 0 写回门控，U 借 y_bf16 / 临时 BF16 缓冲区暂存。
+  template <bool kEmitFp8, PartialMode kPartial, int kRounds>
+  static __global__ void __launch_bounds__(kWideReduceThreads)
+      mega_mhc_reduce_normal_split_h_kernel(const ReduceParams p)
+  {
+    constexpr int kWaves = kWideReduceThreads / 64;
+    constexpr int kPartialFloats = kPartial == PartialMode::Grouped
+        ? kWaves * kNumSlotsUsed : kWaves;
+    __shared__ float l_mix[kNumHCOutputs];
+    __shared__ float l_pre[kNumRoutes];
+    __shared__ float l_sq[2];
+    __shared__ float l_part[kPartialFloats];
+    __shared__ float l_bf16_rms[kEmitFp8 ? 1 : kWaves];
+    __shared__ float l_comb[kNumRoutes * kNumRoutes];
+    float *l_red = kEmitFp8 ? l_part : l_bf16_rms;
+    epilogue_one_token<false, kEmitFp8, kPartial, kRounds, false, kWideReduceThreads, true>(
+        p, blockIdx.x, threadIdx.x, l_mix, l_pre, l_sq, l_red, l_part, l_comb,
+        static_cast<int>(blockIdx.y));
+  }
+
   template <bool kEmitFp8, int kRounds>
   static inline void launch_wide_normal(const ReduceParams &reduce, PartialMode partial,
                                  dim3 grid, hipStream_t stream)
@@ -1007,13 +1109,15 @@ namespace deepgemm::mega_mhc
       Bf16x8Bits u, w, out;
       u.v = *reinterpret_cast<const bf16x8 *>(p.u_io + row + h0);
       w.v = *reinterpret_cast<const bf16x8 *>(p.rmsnorm_weight + h0);
-#pragma unroll
-      for (int i = 0; i < 8; ++i)
-      {
-        const float uf = bf16_bits_to_f32(u.s[i]);
-        const float wf = bf16_bits_to_f32(w.s[i]);
-        out.s[i] = f32_to_bf16_rne_bits((uf * scale) * (wf * p.rmsnorm_scale));
-      }
+      convert_bf16_rne<8, f32_to_bf16_rne_bits>(
+          [&](int i) {
+            const float uf = bf16_bits_to_f32(u.s[i]);
+            const float wf = bf16_bits_to_f32(w.s[i]);
+            return (uf * scale) * (wf * p.rmsnorm_scale);
+          },
+          [&](int i, uint16_t bits) {
+            out.s[i] = bits;
+          });
       if (!kEmitFp8 || (p.flags & kOutputBf16Flag) != 0)
         *reinterpret_cast<bf16x8 *>(p.u_io + row + h0) = out.v;
       if constexpr (kEmitFp8)

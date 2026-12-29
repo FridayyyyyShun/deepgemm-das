@@ -76,7 +76,7 @@ LARGE_BUFFER_CASES = [
 
 
 
-MODES = (1000, 1001, 1002)
+MODES = (1000,)
 
 
 def _bench(fn, repeat=9, iters=30):
@@ -225,8 +225,6 @@ def main():
     rows = []
     for mode in MODES:
         for idx, case in enumerate(CASES):
-            if mode == 1002 and case[2] % 384:
-                continue
             row = run_case(*case, seed=20260811 + idx, mode=mode, accuracy=args.acc)
             if args.per:
                 rows.append(row)
@@ -251,8 +249,6 @@ def main():
 def test_m_grouped_gemm(case, mode):
     if not torch.cuda.is_available():
         pytest.skip("requires a GPU")
-    if mode == 1002 and case[2] % 384:
-        pytest.skip("MODE=1002 requires N divisible by 384")
     run_case(*case, seed=20260811, mode=mode)
 
 

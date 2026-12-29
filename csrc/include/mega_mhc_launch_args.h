@@ -33,12 +33,13 @@ constexpr int kChunkH = 32;
 constexpr int kNumThreads = 256;
 constexpr int kMaxDirectSlots = 8;
 constexpr int kShiftedReduceSplits = 4;
+constexpr int kMaxNormalReduceSplits = 8;
 constexpr int kWideReduceThreads = 512;
 constexpr int kReduceVectorWidth = 8;
 constexpr int kReduceGateThreads = 64;
 
 // 主机根据目标架构选择发射方案。
-enum class MainTile { M32, M16, M1H64, BW1101M16 };
+enum class MainTile { M32, M16, M1H64 };
 enum class PartialMode { Direct, Grouped };
 enum class ReduceTile { Standard, SplitH, Wide, Wave4 };
 
@@ -59,6 +60,7 @@ struct ReducePlan {
   int rounds;  // 轮数为 0 时使用运行时循环。
   int lds_bytes;
   bool needs_bf16_scratch;
+  int splits = 1;  // Normal Split-H 的每 token CTA 数。
 };
 
 // 各架构的发射入口将这些字段转换为设备内核参数。
@@ -104,6 +106,7 @@ struct MegaMhcLaunchArgs {
 };
 
 void mega_mhc_launch_gfx936(const MegaMhcLaunchArgs& args);
+void mega_mhc_launch_full_h(const MegaMhcLaunchArgs& args);
 void mega_mhc_pack_fn_gfx936(const MegaMhcLaunchArgs& args);
 void mega_mhc_launch_gfx938(const MegaMhcLaunchArgs& args);
 void mega_mhc_pack_fn_gfx938(const MegaMhcLaunchArgs& args);
